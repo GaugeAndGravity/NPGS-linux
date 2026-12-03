@@ -29,7 +29,7 @@ cmake --build --preset linux-release
 ./build/release/bin/npgs
 ```
 
-程序默认窗口请求为 1280×960。在主菜单选择“新的模拟”→“开始模拟”进入界面；可用 `T` 切换绕转与自由相机，按 `Esc` 退出。
+程序默认窗口请求为 1280×960，[界面语言](doc/usage.md#界面语言)跟随系统 locale。在主菜单选择“新的模拟”（`NEW SIMULATION`）→“开始模拟”（`ENTRY`）进入界面；可用 `T` 切换绕转与自由相机，按 `Esc` 退出。
 
 吸积盘切换与显示参数见[使用指南](doc/usage.md#吸积盘与参数)。
 

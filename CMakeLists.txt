@@ -144,6 +144,36 @@ if(BUILD_TESTING)
         add_test(NAME npgs-imgui-cjk COMMAND npgs-imgui-font-test --cjk)
         set_tests_properties(npgs-imgui-cjk PROPERTIES LABELS "cpu;ui" TIMEOUT 30 SKIP_RETURN_CODE 77)
         set_tests_properties(npgs-imgui-fonts PROPERTIES LABELS "cpu;ui" TIMEOUT 30)
+
+        add_executable(npgs-locale-test tests/test_locale.cpp
+            NPGS/Sources/Engine/Core/Runtime/AssetLoaders/GetAssetFullPath.cpp
+            NPGS/Sources/Engine/Core/System/UI/I18n/I18nManager.cpp)
+        target_include_directories(npgs-locale-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/NPGS/Sources")
+        target_link_libraries(npgs-locale-test PRIVATE nlohmann_json::nlohmann_json)
+
+        function(npgs_add_locale_test name expected)
+            set(locale_env "LC_ALL=unset:" "LC_MESSAGES=unset:" "LANG=unset:" "LANGUAGE=unset:" ${ARGN})
+            add_test(NAME "npgs-locale-${name}" COMMAND npgs-locale-test "${expected}")
+            set_tests_properties("npgs-locale-${name}" PROPERTIES
+                LABELS "cpu;ui" TIMEOUT 30
+                ENVIRONMENT "NPGS_ASSET_DIR=${CMAKE_CURRENT_SOURCE_DIR}/NPGS/Assets"
+                ENVIRONMENT_MODIFICATION "${locale_env}")
+        endfunction()
+
+        npgs_add_locale_test(unset en)
+        npgs_add_locale_test(lang-zh zh "LANG=set:zh_CN.UTF-8")
+        npgs_add_locale_test(lang-en en "LANG=set:en_GB.UTF-8")
+        npgs_add_locale_test(lang-unsupported en "LANG=set:ja_JP.UTF-8")
+        npgs_add_locale_test(lc-messages zh "LC_ALL=set:" "LC_MESSAGES=set:zh-TW" "LANG=set:en_US.UTF-8")
+        npgs_add_locale_test(lc-all en "LC_ALL=set:en_US.UTF-8" "LC_MESSAGES=set:zh_CN.UTF-8" "LANG=set:zh_CN.UTF-8")
+        npgs_add_locale_test(lc-all-unsupported en "LC_ALL=set:de_DE.UTF-8" "LANG=set:zh_CN.UTF-8")
+        npgs_add_locale_test(language-list zh "LANGUAGE=set:ja::ZH_CN.GBK@modifier:en" "LANG=set:en_US.UTF-8")
+        npgs_add_locale_test(language-unsupported en "LANGUAGE=set:ja:fr" "LANG=set:zh_CN.UTF-8")
+        npgs_add_locale_test(language-c en "LANGUAGE=set:ja:C:zh" "LANG=set:zh_CN.UTF-8")
+        npgs_add_locale_test(c en "LC_ALL=set:C" "LANGUAGE=set:zh" "LANG=set:zh_CN.UTF-8")
+        npgs_add_locale_test(c-utf8 en "LC_MESSAGES=set:C.UTF-8" "LANGUAGE=set:zh" "LANG=set:zh_CN.UTF-8")
+        npgs_add_locale_test(posix en "LANG=set:POSIX" "LANGUAGE=set:zh")
+        npgs_add_locale_test(flavor-not-automatic zh "LANGUAGE=set:zh_flavor" "LANG=set:en_US.UTF-8")
     endif()
     add_test(NAME npgs-resource-layout COMMAND "${CMAKE_COMMAND}"
         "-DRESOURCE_DIR=${CMAKE_CURRENT_BINARY_DIR}/share/npgs"

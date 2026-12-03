@@ -1,10 +1,10 @@
 #pragma once
+#include <cstdint>
 #include <string>
 #include <vector>
 #include <unordered_map>
-#include <memory>
 #include <functional>
-#include "../ui_framework.h" 
+#include "Engine/Core/Base/Base.h"
 
 _NPGS_BEGIN
 _SYSTEM_BEGIN
@@ -31,7 +31,7 @@ public:
     std::string Get(const char* key) const; // 新增重载
 
     // 版本号，用于UI组件轮询
-    uint32_t GetVersion() const { return m_version; }
+    std::uint32_t GetVersion() const { return m_version; }
 
     // 注册语言变更回调 (用于通知应用层刷新动态数据)
     using Callback = std::function<void()>;
@@ -48,7 +48,7 @@ private:
 
     std::unordered_map<std::string, std::string> m_dictionary;
     std::unordered_map<void*, Callback> m_callbacks;
-    uint32_t m_version = 1;
+    std::uint32_t m_version = 1;
 };
 
 inline std::string TR(const std::string& key)

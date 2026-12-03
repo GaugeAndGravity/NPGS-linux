@@ -90,6 +90,7 @@ share/npgs/Assets/
 | `npgs-scroll` | 滚轮百分比设置、分数输入、正反向倍率、禁用调整与相机模式 |
 | `npgs-imgui-fonts` | 字体选择、动态字形、字号 / framebuffer scale、纹理协议与容量检查 |
 | `npgs-imgui-cjk` | 系统 CJK 字体覆盖；缺少相应字体时报告跳过 |
+| `npgs-locale-*` | 启动语言的环境变量优先级、翻译回退与手动切换；无需安装对应 locale |
 | `npgs-resource-layout` | manifest、必需文件与资源布局 |
 | `npgs-spirv` | Vulkan 1.4 SPIR-V 校验与主管线产物，需要 `spirv-val` |
 | `npgs-acceptance-selftest` | 测试辅助脚本的进程、超时与结果判定 |

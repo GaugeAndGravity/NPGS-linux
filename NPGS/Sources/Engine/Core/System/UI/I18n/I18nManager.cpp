@@ -1,6 +1,9 @@
 #include "I18nManager.h"
+#include <algorithm>
+#include <cstdlib>
 #include <fstream>
 #include <stdexcept>
+#include <string_view>
 #include "Engine/Core/Runtime/AssetLoaders/GetAssetFullPath.h"
 #include "nlohmann/json.hpp" // 引入 nlohmann::json 库
 
@@ -9,6 +12,61 @@ using json = nlohmann::json;
 
 _NPGS_BEGIN
 _SYSTEM_BEGIN
+
+namespace
+{
+std::string_view GetMessageLocale()
+{
+    // Read the environment without changing the process locale (e.g. LC_NUMERIC).
+    for (const char* name : {"LC_ALL", "LC_MESSAGES", "LANG"})
+    {
+        if (const char* value = std::getenv(name); value && *value)
+            return value;
+    }
+    return "C";
+}
+
+std::string GetLocaleLanguage(std::string_view locale)
+{
+    // The catalog uses base languages; _flavor variants are selected manually.
+    std::string code(locale.substr(0, locale.find_first_of("_-.@")));
+    for (char& letter : code)
+    {
+        if (letter >= 'A' && letter <= 'Z')
+            letter = static_cast<char>(letter - 'A' + 'a');
+    }
+    return code;
+}
+
+bool IsCLanguage(std::string_view code)
+{
+    return code == "c" || code == "posix";
+}
+
+std::string SelectStartupLanguage(const std::vector<I18nManager::LanguageInfo>& languages)
+{
+    const auto locale = GetMessageLocale();
+    if (IsCLanguage(GetLocaleLanguage(locale)))
+        return "en";
+
+    // Like gettext, use LANGUAGE only outside the C/POSIX locale.
+    const char* language = std::getenv("LANGUAGE");
+    std::string_view preferences = language && *language ? std::string_view(language) : locale;
+    while (!preferences.empty())
+    {
+        const auto separator = preferences.find(':');
+        const auto code = GetLocaleLanguage(preferences.substr(0, separator));
+        if (IsCLanguage(code))
+            break;
+        if (std::ranges::find(languages, code, &I18nManager::LanguageInfo::code) != languages.end())
+            return code;
+        if (separator == std::string_view::npos)
+            break;
+        preferences.remove_prefix(separator + 1);
+    }
+    return "en";
+}
+}
 
 // --- [核心修改] 更新递归函数以处理新的JSON结构 ---
 void ParseJsonRecursive(
@@ -51,17 +109,8 @@ void ParseJsonRecursive(
 
 I18nManager::I18nManager()
 {
-    // 构造时首先加载语言列表
     LoadAvailableLanguages();
-    // 默认加载第一个可用语言，或者一个固定的默认值
-    if (!m_available_languages.empty())
-    {
-        SetLanguage(m_available_languages.size() > 1 ? m_available_languages[1].code : m_available_languages.front().code);
-    }
-    else
-    {
-        SetLanguage("en"); // 回退方案
-    }
+    SetLanguage(SelectStartupLanguage(m_available_languages));
 }
 
 void I18nManager::LoadAvailableLanguages()

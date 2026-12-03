@@ -10,7 +10,17 @@
 ./build/release/bin/npgs
 ```
 
-默认窗口请求为 1280×960。在主菜单选择“新的模拟”→“开始模拟”进入主界面。窗口尺寸由 Wayland compositor 最终决定，平铺桌面可将 NPGS 窗口设为浮动以便自由缩放；Wayland `app_id` 为 `npgs`。
+默认窗口请求为 1280×960。在主菜单选择“新的模拟”（`NEW SIMULATION`）→“开始模拟”（`ENTRY`）进入主界面。窗口尺寸由 Wayland compositor 最终决定，平铺桌面可将 NPGS 窗口设为浮动以便自由缩放；Wayland `app_id` 为 `npgs`。
+
+### 界面语言
+
+启动时按 `LC_ALL` → `LC_MESSAGES` → `LANG` 取第一个非空值作为消息 locale。若不是 `C`、`C.UTF-8` 或 `POSIX`，非空的 `LANGUAGE` 可覆盖它；程序按冒号分隔的顺序选择首个支持的语言，例如 `LANGUAGE=ja:zh:en` 会选简体中文。
+
+目前自动匹配 `zh`（简体中文）和 `en`（英语），忽略地区、编码和修饰符。未设置消息 locale、使用 `C` / `POSIX` 或找不到支持的语言时使用英语。游戏内仍可手动切换，包括风味版。
+
+```sh
+LC_ALL=zh_CN.UTF-8 LANGUAGE= ./build/release/bin/npgs
+```
 
 ### 命令行参数
 
