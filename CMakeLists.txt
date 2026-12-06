@@ -180,7 +180,6 @@ if(BUILD_TESTING)
         "-DMANIFEST=${CMAKE_CURRENT_BINARY_DIR}/npgs-resource-manifest.txt"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CheckResources.cmake")
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_spirv.py")
-        find_package(Python3 COMPONENTS Interpreter REQUIRED)
         find_program(NPGS_SPIRV_VAL NAMES spirv-val)
         if(NPGS_SPIRV_VAL)
             add_test(NAME npgs-spirv COMMAND "${Python3_EXECUTABLE}" -B

@@ -109,6 +109,7 @@ layout(set = 1, binding = 6) uniform samplerCube iAntiground2;
 
 
 layout(set = 1, binding = 9) uniform sampler2D iImageTexture;
+layout(set = 1, binding = 10) uniform sampler3D iSkyFrequencyLut;
 // =============================================================================
 // SECTION 2: 基础工具函数 (噪声、插值、随机)
 // =============================================================================
@@ -248,6 +249,35 @@ vec3 WavelengthToRgb(float wavelength) {
     return color * factor / pow(color.r * color.r + 2.25 * color.g * color.g + 0.36 * color.b * color.b, 0.5) * (0.1 * (color.r + color.g + color.b) + 0.9);
 }
 
+vec3 ShiftSkyColor(vec3 LinearRgb, float Shift)
+{
+    const mat3 RGBToXYZ = mat3(
+        0.4124564, 0.2126729, 0.0193339,
+        0.3575761, 0.7151522, 0.1191920,
+        0.1804375, 0.0721750, 0.9503041);
+    const vec3 Luma = vec3(0.2126729, 0.7151522, 0.0721750);
+    vec3 XYZ = RGBToXYZ * LinearRgb;
+    if (XYZ.y <= 0.0) return vec3(0.0);
+
+    vec2 uv = vec2(4.0, 6.0) * XYZ.xy / dot(XYZ, vec3(1.0, 15.0, 3.0));
+    // CIE 1960 uv and signed log2(g), matching Tools/SkyFrequencyLut/generate.py.
+    vec2 UVIndex = clamp((uv - vec2(0.12, 0.10)) / vec2(0.34, 0.28), 0.0, 1.0);
+    // Concentrate the inner slices on the default g range [1/1.5, 1.5].
+    const float InnerLogShift = log2(1.5);
+    const float OuterRatio = 14.0 / InnerLogShift;
+    float LogShift = log2(max(Shift, exp2(-14.0)));
+    float A = abs(LogShift) / InnerLogShift;
+    float Slice = 24.0 * min(A, 1.0) + 8.0 * log2(clamp(A, 1.0, OuterRatio)) / log2(OuterRatio);
+    const vec3 Size = vec3(128.0, 128.0, 65.0);
+    vec3 GridIndex = vec3(UVIndex * (Size.xy - 1.0), 0.5 * (Size.z - 1.0) + sign(LogShift) * Slice);
+    vec3 Delta = textureLod(iSkyFrequencyLut, (GridIndex + 0.5) / Size, 0.0).rgb;
+    vec3 Shifted = max(LinearRgb + XYZ.y * Delta, vec3(0.0));
+    return Shifted * (XYZ.y / max(dot(Shifted, Luma), 1e-20));
+}
+
+// Legacy power transfer for the compositor, separate from the skybox's sRGB decoding.
+const float kCompositorTransferExponent = 2.2;
+
 //                                                                    立体角比            入射立体角
 vec4 SampleBackground(vec3 Dir, float Shift, float Status, float Magnification, float ScreenSolidAngle)
 {
@@ -301,31 +331,30 @@ vec4 SampleBackground(vec3 Dir, float Shift, float Status, float Magnification, 
     if (gl_FragCoord.y/ iResolution.y>0.5&&iDEBUG==6) Backcolor.rgb *= Magnification;//mix(1.0, StarMultiplier, PointSourceMask);
     // =================================================================
 
-    float BackgroundShift = Shift;
-    vec3 Rcolor = Backcolor.r * 1.0 * WavelengthToRgb(max(453.0, 645.0 / BackgroundShift));
-    vec3 Gcolor = Backcolor.g * 1.5 * WavelengthToRgb(max(416.0, 510.0 / BackgroundShift));
-    vec3 Bcolor = Backcolor.b * 0.6 * WavelengthToRgb(max(380.0, 440.0 / BackgroundShift));
-    vec3 Scolor = Rcolor + Gcolor + Bcolor;
-    float OStrength = 0.3 * Backcolor.r + 0.6 * Backcolor.g + 0.1 * Backcolor.b;
-    float RStrength = 0.3 * Scolor.r + 0.6 * Scolor.g + 0.1 * Scolor.b;
-    Scolor *= OStrength / max(RStrength, 0.001);
-    
-    return iBackgroundBrightmut * vec4(Scolor, Backcolor.a) * pow(Shift, 4.0);
+    float ShiftBrightness = pow(Shift, 4.0);
+    vec3 LinearSky = ShiftBrightness * ShiftSkyColor(Backcolor.rgb, Shift);
+    // The volume compositor expects power-encoded RGB and decodes it in ApplyToneMapping.
+    // The existing background slider also uses that encoded scale.
+    return iBackgroundBrightmut * vec4(pow(LinearSky, vec3(1.0 / kCompositorTransferExponent)),
+                                      ShiftBrightness * Backcolor.a);
+}
+
+float MapToneChannel(float Value, float Peak)
+{
+    // At and above the singularity, use the existing per-channel highlight cap.
+    if (Value >= 1.0) return Peak;
+    return min(-4.0 * log(1.0 - pow(max(Value, 0.0), kCompositorTransferExponent)), Peak);
 }
 
 vec4 ApplyToneMapping(vec4 Result,float shift)
 {
-    float RedFactor   = 3.0 * Result.r / (Result.r + Result.b + Result.g );
-    float BlueFactor  = 3.0 * Result.b / (Result.r + Result.b + Result.g );
-    float GreenFactor = 3.0 * Result.g / (Result.r + Result.b + Result.g );
+    vec3 Color = max(Result.rgb, vec3(0.0));
+    vec3 Factor = 3.0 * Color / max(Color.r + Color.g + Color.b, 1e-20);
     float BloomMax    = max(8.0,shift)+log(max(shift-8.0+1.0,1.0));
-    vec4 Mapped;
-    Mapped.r = min(-4.0 * log( 1.0 - pow(Result.r, 2.2)), BloomMax * RedFactor);
-    Mapped.g = min(-4.0 * log( 1.0 - pow(Result.g, 2.2)), BloomMax * GreenFactor);
-    Mapped.b = min(-4.0 * log( 1.0 - pow(Result.b, 2.2)), BloomMax * BlueFactor);
-    Mapped.a = min(-4.0 * log( 1.0 - pow(Result.a, 2.2)), 4.0);
-    return Mapped;
-    //return Result;
+    return vec4(MapToneChannel(Color.r, BloomMax * Factor.r),
+                MapToneChannel(Color.g, BloomMax * Factor.g),
+                MapToneChannel(Color.b, BloomMax * Factor.b),
+                MapToneChannel(Result.a, 4.0));
 }
 // =============================================================================
 // SECTION 4: 广相计算。Y为自旋方向，ins/outgoing方向笛卡尔形式kerrscild系。+++-。

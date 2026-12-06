@@ -81,6 +81,12 @@ share/npgs/Assets/
 
 运行资源按可执行文件位置发现，`NPGS_ASSET_DIR` 作为显式绝对路径覆盖。可写的导出与缓存使用 XDG 目录，详见[使用指南](../doc/usage.md#资源与用户文件)。
 
+### 天空频移 LUT
+
+`Textures/SkyFrequencyLut.rgba16f` 由[生成器](../NPGS/Tools/SkyFrequencyLut/generate.py)从 [CIE 1931 2° 数据](../NPGS/Tools/SkyFrequencyLut/cie1931.py)生成。文件没有头部，是一层 mip 的小端 `RGBA16F` 体积纹理，尺寸为 `128×128×65`，按 X、Y、Z 从快到慢排列。前三个通道存每单位输入亮度 \(Y\) 的**线性 sRGB 改变量**，A 通道保留为零。中心切片 \(g=1\) 的改变量为零。黑体与三波长近似之间采用经验过渡带：CIE 1960 的 \(|D_{uv}|\le 0.02\) 时全用黑体分支，\(|D_{uv}|\ge 0.08\) 时全用三波长分支。
+
+X、Y 轴分别在 \(u\in[0.12,0.46]\)、\(v\in[0.10,0.38]\) 内等距取点；Z 轴映射带符号的 \(\log_2 g\)。默认 \(g\in[1/1.5,1.5]\) 在 \(\log_2 g\) 上等距，外侧各有 8 层，按 \(|\log_2 g|\) 的等比序列延伸至 \(2^{-14}\) 和 \(2^{14}\)。[着色器](../NPGS/Sources/Engine/Shaders/BlackHole_common.glsl#L252) 将坐标映射到体素中心并在边缘夹取，采样后乘回 \(Y\) 再加到输入颜色；\(g^4\) 亮度乘数在表外应用。维护时需同步生成器、[应用端纹理尺寸和采样器](../NPGS/Sources/Program/Application.cpp#L1411)以及着色器坐标映射；加载器仅能据文件长度核对体素数和大小。
+
 ## 测试维护
 
 默认 CTest 运行 CPU 与静态检查：

@@ -1408,23 +1408,32 @@ std::uint64_t FApplication::ExecuteMainRender(std::uint64_t maxFrames, bool smok
     AssetManager->AddAsset<Art::FShader>("PreBloom", PreBloomShaderFiles, ComputeResourceInfo);
     AssetManager->AddAsset<Art::FShader>("GaussBlur", GaussBlurShaderFiles, ComputeResourceInfo);
     AssetManager->AddAsset<Art::FShader>("Blend", BlendShaderFiles, BlendResourceInfo);
+    constexpr auto SkyboxFormat = vk::Format::eR8G8B8A8Srgb;
+    constexpr auto SkyFrequencyLutFormat = vk::Format::eR16G16B16A16Sfloat;
+    RequireOptimalFormatFeatures(SkyFrequencyLutFormat, physicalDevice.getFormatProperties(SkyFrequencyLutFormat),
+        vk::FormatFeatureFlagBits::eSampledImage | vk::FormatFeatureFlagBits::eSampledImageFilterLinear |
+        vk::FormatFeatureFlagBits::eTransferSrc | vk::FormatFeatureFlagBits::eTransferDst, "Sky frequency LUT");
+    // See Tools/SkyFrequencyLut/generate.py for the raw RGBA16F layout.
+    AssetManager->AddAsset<Art::FTexture3D>(
+        "SkyFrequencyLut", TextureAllocationCreateInfo, "SkyFrequencyLut.rgba16f",
+        vk::Extent3D(128, 128, 65), SkyFrequencyLutFormat);
     AssetManager->AddAsset<Art::FTextureCube>(
-        "Background0", TextureAllocationCreateInfo, "Universe0Skybox", vk::Format::eR8G8B8A8Unorm, vk::Format::eR8G8B8A8Unorm,
+        "Background0", TextureAllocationCreateInfo, "Universe0Skybox", SkyboxFormat, SkyboxFormat,
         vk::ImageCreateFlagBits::eMutableFormat, true, false);
     AssetManager->AddAsset<Art::FTextureCube>(
-        "Antiground0", TextureAllocationCreateInfo, "Antiverse0Skybox", vk::Format::eR8G8B8A8Unorm, vk::Format::eR8G8B8A8Unorm,
+        "Antiground0", TextureAllocationCreateInfo, "Antiverse0Skybox", SkyboxFormat, SkyboxFormat,
         vk::ImageCreateFlagBits::eMutableFormat, true, false);
     AssetManager->AddAsset<Art::FTextureCube>(
-        "Background1", TextureAllocationCreateInfo, "Universe1Skybox", vk::Format::eR8G8B8A8Unorm, vk::Format::eR8G8B8A8Unorm,
+        "Background1", TextureAllocationCreateInfo, "Universe1Skybox", SkyboxFormat, SkyboxFormat,
         vk::ImageCreateFlagBits::eMutableFormat, true, false);
     AssetManager->AddAsset<Art::FTextureCube>(
-        "Antiground1", TextureAllocationCreateInfo, "Antiverse1Skybox", vk::Format::eR8G8B8A8Unorm, vk::Format::eR8G8B8A8Unorm,
+        "Antiground1", TextureAllocationCreateInfo, "Antiverse1Skybox", SkyboxFormat, SkyboxFormat,
         vk::ImageCreateFlagBits::eMutableFormat, true, false);
     AssetManager->AddAsset<Art::FTextureCube>(
-        "Background2", TextureAllocationCreateInfo, "Universe2Skybox", vk::Format::eR8G8B8A8Unorm, vk::Format::eR8G8B8A8Unorm,
+        "Background2", TextureAllocationCreateInfo, "Universe2Skybox", SkyboxFormat, SkyboxFormat,
         vk::ImageCreateFlagBits::eMutableFormat, true, false);
     AssetManager->AddAsset<Art::FTextureCube>(
-        "Antiground2", TextureAllocationCreateInfo, "Antiverse2Skybox", vk::Format::eR8G8B8A8Unorm, vk::Format::eR8G8B8A8Unorm,
+        "Antiground2", TextureAllocationCreateInfo, "Antiverse2Skybox", SkyboxFormat, SkyboxFormat,
         vk::ImageCreateFlagBits::eMutableFormat, true, false);
     AssetManager->AddAsset<Art::FTexture2D>(
         "RKKV", TextureAllocationCreateInfo, "ButtonMap/rkkv0.png", vk::Format::eR8G8B8A8Unorm,
@@ -1472,6 +1481,7 @@ std::uint64_t FApplication::ExecuteMainRender(std::uint64_t maxFrames, bool smok
     auto* PreBloomShader = AssetManager->GetAsset<Art::FShader>("PreBloom");
     auto* GaussBlurShader = AssetManager->GetAsset<Art::FShader>("GaussBlur");
     auto* BlendShader = AssetManager->GetAsset<Art::FShader>("Blend");
+    auto* SkyFrequencyLut = AssetManager->GetAsset<Art::FTexture3D>("SkyFrequencyLut");
     auto* Background0 = AssetManager->GetAsset<Art::FTextureCube>("Background0");
     auto* Antiground0 = AssetManager->GetAsset<Art::FTextureCube>("Antiground0");
     auto* Background1 = AssetManager->GetAsset<Art::FTextureCube>("Background1");
@@ -1530,6 +1540,14 @@ std::uint64_t FApplication::ExecuteMainRender(std::uint64_t maxFrames, bool smok
     SamplerCreateInfo.setMagFilter(vk::Filter::eNearest).setMinFilter(vk::Filter::eNearest);
     Grt::FVulkanSampler PointSampler(SamplerCreateInfo);
 
+    const vk::SamplerCreateInfo SkyFrequencySamplerInfo = vk::SamplerCreateInfo()
+        .setMagFilter(vk::Filter::eLinear)
+        .setMinFilter(vk::Filter::eLinear)
+        .setAddressModeU(vk::SamplerAddressMode::eClampToEdge)
+        .setAddressModeV(vk::SamplerAddressMode::eClampToEdge)
+        .setAddressModeW(vk::SamplerAddressMode::eClampToEdge);
+    Grt::FVulkanSampler SkyFrequencySampler(SkyFrequencySamplerInfo);
+
     auto CreatePostDescriptors = [&]() -> void
     {
         // Prepass traces rays but does not sample the background. Its optimized
@@ -1575,6 +1593,9 @@ std::uint64_t FApplication::ExecuteMainRender(std::uint64_t maxFrames, bool smok
         ImageInfos.push_back(NPGSTexture->CreateDescriptorImageInfo(Sampler));
         CompositeShader->WriteSharedDescriptors(1, 9, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
 
+        ImageInfos.clear();
+        ImageInfos.push_back(SkyFrequencyLut->CreateDescriptorImageInfo(SkyFrequencySampler));
+        CompositeShader->WriteSharedDescriptors(1, 10, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
 
         ImageInfos.clear();
         vk::DescriptorImageInfo DistortionImageInfo(*PointSampler, *DistortionAttachment->GetImageView(), vk::ImageLayout::eShaderReadOnlyOptimal);

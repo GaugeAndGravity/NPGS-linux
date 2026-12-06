@@ -24,6 +24,19 @@ foreach(_asset IN LISTS _assets)
         DESTINATION "${NPGS_INSTALL_RESOURCE_SUBDIR}/${_relative_directory}"
         COMPONENT Resources)
 endforeach()
+find_package(Python3 3.9 COMPONENTS Interpreter REQUIRED)
+set(_sky_lut "Textures/SkyFrequencyLut.rgba16f")
+set(_sky_lut_tool_dir "${PROJECT_SOURCE_DIR}/NPGS/Tools/SkyFrequencyLut")
+add_custom_command(OUTPUT "${NPGS_RESOURCE_DIR}/${_sky_lut}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${NPGS_RESOURCE_DIR}/Textures"
+    COMMAND "${Python3_EXECUTABLE}" -B "${_sky_lut_tool_dir}/generate.py" "${NPGS_RESOURCE_DIR}/${_sky_lut}"
+    DEPENDS "${_sky_lut_tool_dir}/generate.py" "${_sky_lut_tool_dir}/cie1931.py"
+    COMMENT "Bake the shared sky frequency LUT"
+    VERBATIM)
+list(APPEND _resource_outputs "${NPGS_RESOURCE_DIR}/${_sky_lut}")
+string(APPEND _manifest "Assets/${_sky_lut}\n")
+install(FILES "${NPGS_RESOURCE_DIR}/${_sky_lut}"
+    DESTINATION "${NPGS_INSTALL_RESOURCE_SUBDIR}/Textures" COMPONENT Resources)
 install(FILES "${PROJECT_SOURCE_DIR}/LICENSE"
     DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/npgs" COMPONENT Resources)
 add_custom_target(npgs_resources ALL DEPENDS ${_resource_outputs})
@@ -129,7 +142,7 @@ foreach(_name IN LISTS _shader_names)
 endforeach()
 file(CONFIGURE OUTPUT "${PROJECT_BINARY_DIR}/npgs-resource-manifest.txt"
     CONTENT "${_manifest}" @ONLY)
-list(LENGTH _assets _asset_count)
+list(LENGTH _resource_outputs _asset_count)
 list(LENGTH _shader_outputs _shader_count)
 message(STATUS "Runtime data: ${_asset_count} assets and ${_shader_count} compiled shader variants")
 message(STATUS "Build resources: ${NPGS_RESOURCE_DIR}")

@@ -164,6 +164,14 @@ private:
     vk::Extent2D                  _ImageExtent;
 };
 
+class FTexture3D : public FTextureBase
+{
+public:
+    // Uploads one mip of raw data matching an uncompressed color format.
+    // Texels are tightly packed, X fastest; no byte-order conversion.
+    FTexture3D(const VmaAllocationCreateInfo& AllocationCreateInfo, const std::string& Filename,
+               vk::Extent3D Extent, vk::Format Format);
+};
 
 _ASSET_END
 _RUNTIME_END

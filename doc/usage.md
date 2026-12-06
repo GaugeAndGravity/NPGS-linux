@@ -108,7 +108,7 @@ NPGS_FONT="$HOME/.local/share/fonts/MyFont.ttf" ./build/release/bin/npgs
 NPGS_ASSET_DIR="$HOME/.local/share/npgs/Assets" ./build/release/bin/npgs
 ```
 
-自定义资源目录应包含 UI、翻译、纹理、数据表与当前构建生成的 SPIR-V。
+请用与可执行文件对应的同一次构建或安装生成的完整 `Assets` 树作为自定义资源目录的基础。其中既有 `Shaders/` 下的 SPIR-V，也有 `Textures/SkyFrequencyLut.rgba16f`；升级时只替换 SPIR-V 不够。
 
 | 文件 | 默认位置 |
 | --- | --- |
@@ -122,6 +122,6 @@ NPGS_ASSET_DIR="$HOME/.local/share/npgs/Assets" ./build/release/bin/npgs
 
 - **GLFW 初始化失败**：核对当前 Wayland 会话、`WAYLAND_DISPLAY`、`XDG_RUNTIME_DIR`，以及 GLFW 的 Wayland 后端。
 - **Vulkan 设备或格式不可用**：核对驱动、Vulkan 1.4、统一 graphics / compute / present 队列族，以及[支持的 surface 格式](build.md#平台与工具)。
-- **资源加载失败**：核对 `share/npgs/Assets/` 布局与 `NPGS_ASSET_DIR`；重新构建以生成 SPIR-V。
+- **资源加载失败**：核对 `share/npgs/Assets/` 布局与 `NPGS_ASSET_DIR`。重新构建或安装后，用对应的完整 `Assets` 树更新自定义资源目录，确认其中包含 SPIR-V 和 `Textures/SkyFrequencyLut.rgba16f`。
 - **中文或符号缺字**：安装相应语言字体，或用 `NPGS_FONT` 选择覆盖所需字符的字体。
 - **图片盘不可见**：调小内半径（默认 200），再用 `O` 选择图片盘。

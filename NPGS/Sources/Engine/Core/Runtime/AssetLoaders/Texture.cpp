@@ -5,7 +5,9 @@
 #include <exception>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <ranges>
+#include <stdexcept>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -657,11 +659,9 @@ void FTextureBase::CopyBlitGenerateTexture(vk::Buffer SrcBuffer, vk::Extent3D Ex
     CommandBuffer.Begin(vk::CommandBufferUsageFlagBits::eOneTimeSubmit);
 
     vk::ImageSubresourceLayers Subresource(vk::ImageAspectFlagBits::eColor, 0, 0, ArrayLayers);
-    vk::Extent3D Extent3D = { Extent.width, Extent.height, 1 };
-
     vk::BufferImageCopy BufferImageCopy = vk::BufferImageCopy()
         .setImageSubresource(Subresource)
-        .setImageExtent(Extent3D);
+        .setImageExtent(Extent);
 
     Graphics::FImageMemoryBarrierParameterPack CopyBarrier(
         vk::PipelineStageFlagBits2::eTopOfPipe,
@@ -1038,6 +1038,32 @@ void FTextureCube::CreateCubemap(const std::byte* Sources, vk::Extent2D Extent, 
                           vk::Extent3D(_ImageExtent.width, _ImageExtent.height, 1), CubeFlags, 6, bGenerateMipmaps);
 
     _StagingBufferPool->ReleaseBuffer(StagingBuffer);
+}
+
+FTexture3D::FTexture3D(const VmaAllocationCreateInfo& AllocationCreateInfo, const std::string& Filename,
+                       vk::Extent3D Extent, vk::Format Format)
+    : FTextureBase(Graphics::FVulkanContext::GetClassInstance()->GetVmaAllocator(), &AllocationCreateInfo)
+{
+    const auto Path = GetAssetFullPath(EAssetType::kTexture, Filename);
+    const auto Size = std::streamsize(vk::DeviceSize(Extent.width) * Extent.height * Extent.depth
+                                     * Graphics::GetFormatInfo(Format).PixelSize);
+    std::ifstream File(Path, std::ios::binary | std::ios::ate);
+    if (!File || File.tellg() != Size)
+        throw std::runtime_error("Missing or invalid raw 3D texture: " + Path);
+
+    std::vector<std::byte> Data(static_cast<std::size_t>(Size));
+    if (!File.seekg(0).read(reinterpret_cast<char*>(Data.data()), Size))
+        throw std::runtime_error("Cannot read raw 3D texture: " + Path);
+
+    auto* Pool = Graphics::FStagingBufferPool::GetInstance();
+    auto Release = [Pool](Graphics::FStagingBuffer* Buffer) { Pool->ReleaseBuffer(Buffer); };
+    VmaAllocationCreateInfo StagingCreateInfo{ .usage = VMA_MEMORY_USAGE_CPU_TO_GPU };
+    std::unique_ptr<Graphics::FStagingBuffer, decltype(Release)> StagingBuffer(
+        Pool->AcquireBuffer(Data.size(), &StagingCreateInfo), Release);
+    StagingBuffer->SubmitBufferData(0, 0, Data.size(), Data.data());
+
+    CreateTextureInternal(StagingBuffer.get(), Format, Format, vk::ImageType::e3D, vk::ImageViewType::e3D,
+                          Extent, {}, 1, false);
 }
 
 _ASSET_END

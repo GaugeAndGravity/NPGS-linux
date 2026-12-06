@@ -10,13 +10,13 @@
 
 | 类别 | 依赖 |
 | --- | --- |
-| 构建工具 | CMake ≥ 3.28、Ninja、pkg-config、Git |
+| 构建工具 | CMake ≥ 3.28、Ninja、pkg-config、Git、Python ≥ 3.9（构建天空频移 LUT，仅使用标准库） |
 | 编译器 | 支持 C++23 及项目所用标准库功能的 GCC 或 Clang 工具链 |
 | 窗口 | GLFW ≥ 3.4（Wayland 后端）、Wayland、wayland-protocols、libxkbcommon |
 | 图形 | Vulkan ≥ 1.4 头文件与 loader、匹配 GPU 的 Vulkan 驱动 |
 | 着色器 | 支持 Vulkan 1.4 目标的 `glslc` 或 `glslangValidator` / `glslang` |
 | 系统库 | GLM ≥ 1.0、fmt、spdlog、Assimp、nlohmann/json ≥ 3.11、Boost.Multiprecision、stb、Fontconfig |
-| 测试 | Python 3、SPIRV-Tools（`spirv-val`） |
+| 测试 | SPIRV-Tools（`spirv-val`） |
 | 字体 | 覆盖界面语言的系统字体，中文推荐 Noto CJK |
 
 ### Gentoo
