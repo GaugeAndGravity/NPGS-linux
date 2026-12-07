@@ -9,6 +9,7 @@ layout(set = 1, binding = 7) uniform sampler2D iPrepassDistortion; // Point Filt
 layout(set = 1, binding = 8) uniform sampler2D iPrepassVolumetric; // Point Filter: RGBA=Volumetric
 
 #include "BlackHole_common.glsl"
+#include "Common/SceneRgbStorage.glsl"
 
 // 边缘检测阈值
 const float EDGE_NORMAL_THRESHOLD = 0.99; // 方向向量点积阈值
@@ -166,7 +167,7 @@ void main()
         // =========================================================
 
         // 将放大率和屏幕立体角传入背景采样器
-        vec4 Bg = SampleBackground(CurrentDir, CurrentShift, CurrentStatus, Magnification, ScreenSolidAngle);
+        vec3 Bg = SampleBackground(CurrentDir, CurrentShift, CurrentStatus, Magnification, ScreenSolidAngle);
         
         float rawStatus = CurrentStatus;            
         CurrentStatus   = round(rawStatus);         
@@ -175,13 +176,13 @@ void main()
         {
             float cMax = max(max(Bg.r, Bg.g), Bg.b);
             float cMin = min(min(Bg.r, Bg.g), Bg.b);
-            Bg.rgb = vec3(cMax + cMin) - Bg.rgb;
-            if(iWhitehole==0) Bg=vec4(0.0);
+            Bg = vec3(cMax + cMin) - Bg;
+            if(iWhitehole==0) Bg=vec3(0.0);
         }
         float invA = 1.0 - FinalColor.a;
-        vec4 colorFactor = vec4(pow(invA, 1.0), pow(invA, 1.6), pow(invA, 2.5), 1.0);
+        vec3 colorFactor = pow(vec3(invA), vec3(1.0, 1.6, 2.5));
         
-        FinalColor += 0.9999999 * Bg * colorFactor;
+        FinalColor.rgb += Bg * colorFactor;
     }
 
     
@@ -189,13 +190,10 @@ void main()
     // 如果差值较大 (约为 0.2)，则为负能量
 
 
-    // -------------------------------------------------------------------------
-    // 3. 后处理
-    // -------------------------------------------------------------------------
-    FinalColor = ApplyToneMapping(FinalColor,CurrentShift);
+    FinalColor.a = clamp(FinalColor.a, 0.0, 1.0);
 
-
-    // TAA 混合
+    // Mix scene-linear values, then clamp RGB for the FP16 attachment.
     vec4 PrevColor = texelFetch(iHistoryTex, ivec2(gl_FragCoord.xy), 0);
-    FragColor      = (iBlendWeight) * FinalColor + (1.0 - iBlendWeight) * PrevColor;
+    vec4 Blended = mix(PrevColor, FinalColor, iBlendWeight);
+    FragColor = vec4(clamp(Blended.rgb, vec3(0.0), vec3(kFp16Max)), Blended.a);
 }

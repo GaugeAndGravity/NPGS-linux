@@ -11,6 +11,7 @@ layout(location = 0) out vec4 OutDistortionFlag;
 layout(location = 1) out vec4 OutVolumetric;
 
 #include "BlackHole_common.glsl"
+#include "Common/SceneRgbStorage.glsl"
 
 
 
@@ -25,5 +26,5 @@ void main()
     OutDistortionFlag.xyz = res.EscapeDir * res.FreqShift;
     OutDistortionFlag.w   = res.Status;
 
-    OutVolumetric = res.AccumColor;
+    OutVolumetric = vec4(clamp(res.AccumColor.rgb, vec3(0.0), vec3(kFp16Max)), res.AccumColor.a);
 }

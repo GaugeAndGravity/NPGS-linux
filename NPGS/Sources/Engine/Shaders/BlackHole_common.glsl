@@ -88,7 +88,6 @@ layout(set = 0, binding = 1) uniform BlackHoleArgs
     float iPhotonRingBoost;              //光子环亮度增亮
     float iPhotonRingColorTempBoost;     //光子环颜色增蓝
     float iBoostRot;                     //增强在自旋非0的非对称程度
-    //吸积盘的亮度限制貌似写死2.2了
     //应该添加背景的频移 亮度和颜色限制系数
 
     float iJetRedShiftIntensityExponent; //喷流频移——亮度指数
@@ -97,6 +96,7 @@ layout(set = 0, binding = 1) uniform BlackHoleArgs
     float iJetShiftMax;                  //喷流蓝移限制
 
     float iBlendWeight;                  //TAA前后帧混合权重。
+    float iDiskShiftMax;                  //吸积盘频移亮度倍率上限
 };
 
 layout(set = 1, binding = 0) uniform texture2D iHistoryTex;
@@ -208,18 +208,26 @@ float Shape(float x, float Alpha, float Beta)
 // SECTION 3: 颜色与光谱函数     采样与后处理
 // =============================================================================
 
-vec3 KelvinToRgb(float Kelvin)
+const vec3 kLinearRgbLuma = vec3(0.2126729, 0.7151522, 0.0721750);
+
+vec3 KelvinToLinearRgb(float Kelvin)
 {
     if (Kelvin < 400.01) return vec3(0.0);
-    float Teff     = (Kelvin - 6500.0) / (6500.0 * Kelvin * 2.2);
-    vec3  RgbColor = vec3(0.0);
-    RgbColor.r = exp(2.05539304e4 * Teff);
-    RgbColor.g = exp(2.63463675e4 * Teff);
-    RgbColor.b = exp(3.30145739e4 * Teff);
-    float BrightnessScale = 1.0 / max(max(1.5 * RgbColor.r, RgbColor.g), RgbColor.b);
-    if (Kelvin < 1000.0) BrightnessScale *= (Kelvin - 400.0) / 600.0;
-    RgbColor *= BrightnessScale;
-    return RgbColor;
+    float Teff = (Kelvin - 6500.0) / (6500.0 * Kelvin);
+    vec3 RgbColor = exp(vec3(2.05539304e4, 2.63463675e4, 3.30145739e4) * Teff);
+    // Normalize to unit linear luminance, with a fade from 400 K to 1000 K.
+    float Brightness = min((Kelvin - 400.0) / 600.0, 1.0);
+    return RgbColor * (Brightness / dot(RgbColor, kLinearRgbLuma));
+}
+
+vec3 AdjustLinearSaturation(vec3 Color, float Saturation)
+{
+    Color = max(Color, vec3(0.0));
+    float Luma = dot(Color, kLinearRgbLuma);
+    vec3 Chroma = Color - vec3(Luma);
+    // Limit chroma before a channel goes negative, preserving luminance and hue.
+    float ChromaLimit = Luma / max(max(-Chroma.r, max(-Chroma.g, -Chroma.b)), 1e-20);
+    return max(vec3(Luma) + clamp(1.0 + Saturation, 0.0, ChromaLimit) * Chroma, vec3(0.0));
 }
 
 vec3 WavelengthToRgb(float wavelength) {
@@ -255,7 +263,6 @@ vec3 ShiftSkyColor(vec3 LinearRgb, float Shift)
         0.4124564, 0.2126729, 0.0193339,
         0.3575761, 0.7151522, 0.1191920,
         0.1804375, 0.0721750, 0.9503041);
-    const vec3 Luma = vec3(0.2126729, 0.7151522, 0.0721750);
     vec3 XYZ = RGBToXYZ * LinearRgb;
     if (XYZ.y <= 0.0) return vec3(0.0);
 
@@ -272,14 +279,11 @@ vec3 ShiftSkyColor(vec3 LinearRgb, float Shift)
     vec3 GridIndex = vec3(UVIndex * (Size.xy - 1.0), 0.5 * (Size.z - 1.0) + sign(LogShift) * Slice);
     vec3 Delta = textureLod(iSkyFrequencyLut, (GridIndex + 0.5) / Size, 0.0).rgb;
     vec3 Shifted = max(LinearRgb + XYZ.y * Delta, vec3(0.0));
-    return Shifted * (XYZ.y / max(dot(Shifted, Luma), 1e-20));
+    return Shifted * (XYZ.y / max(dot(Shifted, kLinearRgbLuma), 1e-20));
 }
 
-// Legacy power transfer for the compositor, separate from the skybox's sRGB decoding.
-const float kCompositorTransferExponent = 2.2;
-
 //                                                                    立体角比            入射立体角
-vec4 SampleBackground(vec3 Dir, float Shift, float Status, float Magnification, float ScreenSolidAngle)
+vec3 SampleBackground(vec3 Dir, float Shift, float Status, float Magnification, float ScreenSolidAngle)
 {
     vec4 Backcolor;
 
@@ -331,30 +335,7 @@ vec4 SampleBackground(vec3 Dir, float Shift, float Status, float Magnification, 
     if (gl_FragCoord.y/ iResolution.y>0.5&&iDEBUG==6) Backcolor.rgb *= Magnification;//mix(1.0, StarMultiplier, PointSourceMask);
     // =================================================================
 
-    float ShiftBrightness = pow(Shift, 4.0);
-    vec3 LinearSky = ShiftBrightness * ShiftSkyColor(Backcolor.rgb, Shift);
-    // The volume compositor expects power-encoded RGB and decodes it in ApplyToneMapping.
-    // The existing background slider also uses that encoded scale.
-    return iBackgroundBrightmut * vec4(pow(LinearSky, vec3(1.0 / kCompositorTransferExponent)),
-                                      ShiftBrightness * Backcolor.a);
-}
-
-float MapToneChannel(float Value, float Peak)
-{
-    // At and above the singularity, use the existing per-channel highlight cap.
-    if (Value >= 1.0) return Peak;
-    return min(-4.0 * log(1.0 - pow(max(Value, 0.0), kCompositorTransferExponent)), Peak);
-}
-
-vec4 ApplyToneMapping(vec4 Result,float shift)
-{
-    vec3 Color = max(Result.rgb, vec3(0.0));
-    vec3 Factor = 3.0 * Color / max(Color.r + Color.g + Color.b, 1e-20);
-    float BloomMax    = max(8.0,shift)+log(max(shift-8.0+1.0,1.0));
-    return vec4(MapToneChannel(Color.r, BloomMax * Factor.r),
-                MapToneChannel(Color.g, BloomMax * Factor.g),
-                MapToneChannel(Color.b, BloomMax * Factor.b),
-                MapToneChannel(Result.a, 4.0));
+    return iBackgroundBrightmut * pow(Shift, 4.0) * ShiftSkyColor(Backcolor.rgb, Shift);
 }
 // =============================================================================
 // SECTION 4: 广相计算。Y为自旋方向，ins/outgoing方向笛卡尔形式kerrscild系。+++-。
@@ -1774,7 +1755,7 @@ vec4 DiskColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
                              }
                          }
                      
-                         SampleColor.xyz *= BrightWithoutRedshift * KelvinToRgb(VisionTemperature); 
+                          SampleColor.xyz *= BrightWithoutRedshift * KelvinToLinearRgb(VisionTemperature);
                          SampleColor.xyz *= min(pow(FreqRatio, RedShiftIntensityExponent), ShiftMax); 
                          SampleColor.xyz *= min(1.0, 1.3 * (OuterRadius - PosR) / (OuterRadius - InterRadius)); //内侧增亮
                          SampleColor.a   *= 0.125;
@@ -1849,25 +1830,17 @@ vec4 DiskColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
                          float aG = 1.0 + Reddening * (3.0 - 1.0);
                          float aB = 1.0 + Reddening * (6.0 - 1.0);
                          
-                         float Sum_rgb = (StepColor.r + StepColor.g + StepColor.b) * pow(1.0 - CurrentResult.a, aG);
-                         float Denominator = StepColor.r * pow(1.0 - CurrentResult.a, aR) + StepColor.g * pow(1.0 - CurrentResult.a, aG) + StepColor.b * pow(1.0 - CurrentResult.a, aB);
-                         
-                         float r001 = 0.0; float g001 = 0.0; float b001 = 0.0;
-                         if (Denominator > 0.000001)//饱和度
-                         {
-                             r001 = Sum_rgb * StepColor.r * pow(1.0 - CurrentResult.a, aR) / Denominator;
-                             g001 = Sum_rgb * StepColor.g * pow(1.0 - CurrentResult.a, aG) / Denominator;
-                             b001 = Sum_rgb * StepColor.b * pow(1.0 - CurrentResult.a, aB) / Denominator;
-                             
-                             r001 *= pow(3.0 * r001 / (r001 + g001 + b001), Saturation);
-                             g001 *= pow(3.0 * g001 / (r001 + g001 + b001), Saturation);
-                             b001 *= pow(3.0 * b001 / (r001 + g001 + b001), Saturation);
-                         }
-                         
-                         CurrentResult.r += r001;
-                         CurrentResult.g += g001;
-                         CurrentResult.b += b001;
-                         CurrentResult.a += StepColor.a * (1.0 - CurrentResult.a);
+                          vec3 Transmission = pow(vec3(1.0 - CurrentResult.a), vec3(aR, aG, aB));
+                          float Sum_rgb = dot(StepColor.rgb, vec3(1.0)) * Transmission.g;
+                           vec3 Transmitted = StepColor.rgb * Transmission;
+                           float Denominator = dot(Transmitted, vec3(1.0));
+
+                           // Keep the legacy cutoff to skip RGB normalization when the transmitted sum is tiny.
+                           if (Denominator > 0.000001)
+                          {
+                              CurrentResult.rgb += AdjustLinearSaturation(Transmitted * (Sum_rgb / Denominator), Saturation);
+                          }
+                          CurrentResult.a += StepColor.a * (1.0 - CurrentResult.a);
                      }
                  }
             }
@@ -2049,7 +2022,7 @@ vec4 DiskColorPhy(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
                  SampleColor.xyz = vec3(BrightWithoutRedshift);
                  SampleColor.a = Density;
 
-                 SampleColor.xyz *= KelvinToRgb(VisionTemperature); 
+                  SampleColor.xyz *= KelvinToLinearRgb(VisionTemperature);
                  SampleColor.xyz *= pow(FreqRatio, RedShiftIntensityExponent); 
 
                  SampleColor.xyz *= Brightmut;
@@ -2781,7 +2754,7 @@ vec4 JetColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
                 float FreqRatio = 1.0 / max(1e-6, E_emit);
 
                 float JetTemperature = min(100000.0 * FreqRatio,100000.0); 
-                AccumColor.xyz *= KelvinToRgb(JetTemperature);
+                AccumColor.xyz *= KelvinToLinearRgb(JetTemperature);
                 AccumColor.xyz *= min(pow(FreqRatio, JetRedShiftIntensityExponent), JetShiftMax);
                 AccumColor *= JetBrightmut * (0.5 + 0.5 * tanh(log(max(1e-6, AccretionRate)) + 1.0));
                 AccumColor.a *= 0.0; 
@@ -2794,28 +2767,18 @@ vec4 JetColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
                     AccumColor.rgb = vec3(cMax + cMin) - AccumColor.rgb;
                 }
 
-                // ... (颜色累加不变)
                 float aR = 1.0 + JetReddening * (1.0 - 1.0);
                 float aG = 1.0 + JetReddening * (3.0 - 1.0);
                 float aB = 1.0 + JetReddening * (6.0 - 1.0);
-                float Sum_rgb = (AccumColor.r + AccumColor.g + AccumColor.b) * pow(1.0 - CurrentResult.a, aG);
-                
-                float Denominator = AccumColor.r * pow(1.0 - CurrentResult.a, aR) + AccumColor.g * pow(1.0 - CurrentResult.a, aG) + AccumColor.b * pow(1.0 - CurrentResult.a, aB);
-                float r001 = 0.0; float g001 = 0.0; float b001 = 0.0;
+                vec3 Transmission = pow(vec3(1.0 - CurrentResult.a), vec3(aR, aG, aB));
+                float Sum_rgb = dot(AccumColor.rgb, vec3(1.0)) * Transmission.g;
+                vec3 Transmitted = AccumColor.rgb * Transmission;
+                float Denominator = dot(Transmitted, vec3(1.0));
+                // Same cutoff as the disk: skip RGB normalization, but still accumulate opacity.
                 if (Denominator > 0.000001)
                 {
-                    r001 = Sum_rgb * AccumColor.r * pow(1.0 - CurrentResult.a, aR) / Denominator;
-                    g001 = Sum_rgb * AccumColor.g * pow(1.0 - CurrentResult.a, aG) / Denominator;
-                    b001 = Sum_rgb * AccumColor.b * pow(1.0 - CurrentResult.a, aB) / Denominator;
-                    
-                    r001 *= pow(3.0 * r001 / (r001 + g001 + b001), JetSaturation);
-                    g001 *= pow(3.0 * g001 / (r001 + g001 + b001), JetSaturation);
-                    b001 *= pow(3.0 * b001 / (r001 + g001 + b001), JetSaturation);
+                    CurrentResult.rgb += AdjustLinearSaturation(Transmitted * (Sum_rgb / Denominator), JetSaturation);
                 }
-                
-                CurrentResult.r += r001;
-                CurrentResult.g += g001;
-                CurrentResult.b += b001;
                 CurrentResult.a += AccumColor.a * (1.0 - CurrentResult.a);
             }
         }
@@ -3159,7 +3122,7 @@ vec4 DensestarColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
             float ObsTemp_Kelvin = BaseTemp_Kelvin * pow(g, iDensestarRedShiftColorExponent);
             
             // 获取对应色温的黑体颜色
-            vec3 BlackBodyColor = KelvinToRgb(ObsTemp_Kelvin);
+            vec3 BlackBodyColor = KelvinToLinearRgb(ObsTemp_Kelvin);
 
             // 观测亮度 = (自身静止温度导致的热辐射亮度基数) * (g ^ 频移亮度指数)
             float BaseIntensity = pow(BaseTemp_Kelvin / 6000.0, iDensestarBlackbodyIntensityExponent); 
@@ -3808,7 +3771,7 @@ vec4 GridColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
 
                 if (GridIntensity > 0.01) {
                     float BaseTemp = 6500.0;
-                    vec3 BlackbodyColor = KelvinToRgb(BaseTemp * Shift);
+                    vec3 BlackbodyColor = KelvinToLinearRgb(BaseTemp * Shift);
                     float Intensity = min(1.5 * pow(Shift, 4.0), 20.0);
                     vec4 GridCol = vec4(BlackbodyColor * Intensity, 1.0);
                     
@@ -3861,7 +3824,7 @@ vec4 GridColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
             float Shift = 1.0 / max(1e-6, abs(E_emit));
             
             float BaseTemp = 6500.0; 
-            vec3 BlackbodyColor = KelvinToRgb(BaseTemp * Shift);
+                    vec3 BlackbodyColor = KelvinToLinearRgb(BaseTemp * Shift);
             float Intensity = min(2.0 * pow(Shift, 4.0), 30.0);
             
             vec4 GridCol = vec4(BlackbodyColor * Intensity, 1.0);
@@ -4062,7 +4025,6 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
     // 包围球
     float RaymarchingBoundary = max(max(iOuterRadiusRs + 1.0, 501.0),iSpin*2.0);
     float BackgroundShiftMax = 2.0;
-    float ShiftMax = 1.0; //吸积盘亮度最大值
     float CurrentUniverseSign = iUniverseSign;
     if (iBlackHoleMassSol<0.0)
     {
@@ -5113,7 +5075,7 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
            {
                Result = DiskColor(Result, X, LastX,  P_cov,LastP_cov, E_conserved,
                              iInterRadiusRs, iOuterRadiusRs, iThinRs, iHopper, iBrightmut, iDarkmut, iReddening, iSaturation, DiskArgument, 
-                             iBlackbodyIntensityExponent, iRedShiftColorExponent, iRedShiftIntensityExponent, PeakTemperature, ShiftMax, 
+                             iBlackbodyIntensityExponent, iRedShiftColorExponent, iRedShiftIntensityExponent, PeakTemperature, iDiskShiftMax,
                              PhysicalSpinA, 
                              PhysicalQ2, isoutgoing, 
                              ThetaInShell,
@@ -5143,7 +5105,7 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
         //   {
         //       Result = DiskColortoBlue(Result, ActualStepLength_ingoing, X_ingoing, LastX_ingoing, RayDir_ingoing, LastDir_ingoing, P_cov_ingoing, E_conserved,
         //                     iInterRadiusRs, iOuterRadiusRs, iThinRs, iHopper, iBrightmut, iDarkmut, iReddening, iSaturation, DiskArgument, 
-        //                     iBlackbodyIntensityExponent, iRedShiftColorExponent, iRedShiftIntensityExponent, PeakTemperature, ShiftMax, 
+        //                     iBlackbodyIntensityExponent, iRedShiftColorExponent, iRedShiftIntensityExponent, PeakTemperature, iDiskShiftMax,
         //                     clamp(PhysicalSpinA, -0.49, 0.49), 
         //                     PhysicalQ2, false, 
         //                     ThetaInShell,

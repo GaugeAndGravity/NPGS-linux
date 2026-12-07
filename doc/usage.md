@@ -110,6 +110,10 @@ NPGS_ASSET_DIR="$HOME/.local/share/npgs/Assets" ./build/release/bin/npgs
 
 请用与可执行文件对应的同一次构建或安装生成的完整 `Assets` 树作为自定义资源目录的基础。其中既有 `Shaders/` 下的 SPIR-V，也有 `Textures/SkyFrequencyLut.rgba16f`；升级时只替换 SPIR-V 不够。
 
+默认背景 `Textures/Universe0Skybox/` 使用 2MASS 渲染的 HDR 面图。升级已有资源目录时，整目录替换旧天空盒，避免同一面同时存在 JPEG 和 PNG。
+
+替换天空盒时，每个目录须提供同尺寸的六张正方形面图：`PosX`、`NegX`、`PosY`、`NegY`、`PosZ`、`NegZ`。RGB8 沿用 sRGB。HDR 天空盒的六张面图都必须是 RGB16 PNG，并对线性 sRGB 的三个通道分别使用 SMPTE ST 2084（PQ）编码。程序根据 PNG 的位深和颜色类型选择解码方式，不读取色彩配置；码值 `0` 对应场景线性值 `0`，`65535` 对应 `10000`。导出时，先把每通道的场景线性值限制在 `[0, 10000]`、除以 `10000`，再用 ST 2084 的反 EOTF 并量化为 16 位整数。
+
 | 文件 | 默认位置 |
 | --- | --- |
 | 截图 | `${XDG_STATE_HOME:-$HOME/.local/state}/npgs/Screenshot_Batch_时间戳/` |

@@ -130,7 +130,7 @@ vk::Format SelectSceneColorFormat(vk::Format format, vk::ColorSpaceKHR colorSpac
     {
         throw std::runtime_error("Unsupported presentation color path: " + vk::to_string(format) +
             " / " + vk::to_string(colorSpace) +
-            "; expected RGBA8/BGRA8 UNORM with SRGB_NONLINEAR. sRGB/HDR output conversion is not implemented.");
+            "; expected RGBA8/BGRA8 UNORM with SRGB_NONLINEAR.");
     }
     return format;
 }
@@ -1190,7 +1190,7 @@ std::uint64_t FApplication::ExecuteMainRender(std::uint64_t maxFrames, bool smok
     RequireOptimalFormatFeatures(vk::Format::eR8G8B8A8Unorm,
         physicalDevice.getFormatProperties(vk::Format::eR8G8B8A8Unorm), kUIBlurFeatures, "UI blur");
     NpgsCoreInfo("Presentation color path: SceneColor/Blend/swapchain format {}, colorSpace {}; "
-        "UI blur format R8G8B8A8Unorm, existing UNORM tone mapping unchanged.",
+        "shader sRGB encoding, UI blur format R8G8B8A8Unorm.",
         vk::to_string(SceneColorFormat[0]), vk::to_string(SceneColorSpace));
     // 初始化 UI 渲染器
     _uiRenderer = std::make_unique<Grt::FVulkanUIRenderer>();
@@ -1409,6 +1409,7 @@ std::uint64_t FApplication::ExecuteMainRender(std::uint64_t maxFrames, bool smok
     AssetManager->AddAsset<Art::FShader>("GaussBlur", GaussBlurShaderFiles, ComputeResourceInfo);
     AssetManager->AddAsset<Art::FShader>("Blend", BlendShaderFiles, BlendResourceInfo);
     constexpr auto SkyboxFormat = vk::Format::eR8G8B8A8Srgb;
+    constexpr auto SkyboxPng16Transfer = Art::FTextureCube::EPng16Transfer::kPq;
     constexpr auto SkyFrequencyLutFormat = vk::Format::eR16G16B16A16Sfloat;
     RequireOptimalFormatFeatures(SkyFrequencyLutFormat, physicalDevice.getFormatProperties(SkyFrequencyLutFormat),
         vk::FormatFeatureFlagBits::eSampledImage | vk::FormatFeatureFlagBits::eSampledImageFilterLinear |
@@ -1419,22 +1420,22 @@ std::uint64_t FApplication::ExecuteMainRender(std::uint64_t maxFrames, bool smok
         vk::Extent3D(128, 128, 65), SkyFrequencyLutFormat);
     AssetManager->AddAsset<Art::FTextureCube>(
         "Background0", TextureAllocationCreateInfo, "Universe0Skybox", SkyboxFormat, SkyboxFormat,
-        vk::ImageCreateFlagBits::eMutableFormat, true, false);
+        vk::ImageCreateFlagBits::eMutableFormat, true, false, SkyboxPng16Transfer);
     AssetManager->AddAsset<Art::FTextureCube>(
         "Antiground0", TextureAllocationCreateInfo, "Antiverse0Skybox", SkyboxFormat, SkyboxFormat,
-        vk::ImageCreateFlagBits::eMutableFormat, true, false);
+        vk::ImageCreateFlagBits::eMutableFormat, true, false, SkyboxPng16Transfer);
     AssetManager->AddAsset<Art::FTextureCube>(
         "Background1", TextureAllocationCreateInfo, "Universe1Skybox", SkyboxFormat, SkyboxFormat,
-        vk::ImageCreateFlagBits::eMutableFormat, true, false);
+        vk::ImageCreateFlagBits::eMutableFormat, true, false, SkyboxPng16Transfer);
     AssetManager->AddAsset<Art::FTextureCube>(
         "Antiground1", TextureAllocationCreateInfo, "Antiverse1Skybox", SkyboxFormat, SkyboxFormat,
-        vk::ImageCreateFlagBits::eMutableFormat, true, false);
+        vk::ImageCreateFlagBits::eMutableFormat, true, false, SkyboxPng16Transfer);
     AssetManager->AddAsset<Art::FTextureCube>(
         "Background2", TextureAllocationCreateInfo, "Universe2Skybox", SkyboxFormat, SkyboxFormat,
-        vk::ImageCreateFlagBits::eMutableFormat, true, false);
+        vk::ImageCreateFlagBits::eMutableFormat, true, false, SkyboxPng16Transfer);
     AssetManager->AddAsset<Art::FTextureCube>(
         "Antiground2", TextureAllocationCreateInfo, "Antiverse2Skybox", SkyboxFormat, SkyboxFormat,
-        vk::ImageCreateFlagBits::eMutableFormat, true, false);
+        vk::ImageCreateFlagBits::eMutableFormat, true, false, SkyboxPng16Transfer);
     AssetManager->AddAsset<Art::FTexture2D>(
         "RKKV", TextureAllocationCreateInfo, "ButtonMap/rkkv0.png", vk::Format::eR8G8B8A8Unorm,
         vk::Format::eR8G8B8A8Unorm, vk::ImageCreateFlags(), false, false);
@@ -1464,8 +1465,8 @@ std::uint64_t FApplication::ExecuteMainRender(std::uint64_t maxFrames, bool smok
                 std::string filename = entry.path().filename().string();
                 std::string texName = "DiskTex_" + filename;
                 AssetManager->AddAsset<Art::FTexture2D>(
-                    texName, TextureAllocationCreateInfo, "Disk/" + filename, vk::Format::eR8G8B8A8Unorm,
-                    vk::Format::eR8G8B8A8Unorm, vk::ImageCreateFlags(), false, false);
+                    texName, TextureAllocationCreateInfo, "Disk/" + filename, vk::Format::eR8G8B8A8Srgb,
+                    vk::Format::eR8G8B8A8Srgb, vk::ImageCreateFlags(), false, false);
                 g_DiskTextures.push_back(texName);
             }
         }
@@ -1513,7 +1514,7 @@ std::uint64_t FApplication::ExecuteMainRender(std::uint64_t maxFrames, bool smok
                     "iCamDataCoordisOutgoing","DEBUG","Prepass","Whitehole","InWhichUniverse","Grid","EnableHeatHaze","EnableShadowCulling", "ObserverMode","Polarization","UseImageDisk",
                     "Quality","UniverseSign",
                      "BlackHoleTime","BlackHoleMassSol", "Spin","Q2", "Mu", "AccretionRate","BackShiftMax","DensestarsurfaceR","DensestarBlackbodyIntensityExponent","DensestarRedShiftColorExponent","DensestarRedShiftIntensityExponent","DensestarBrightmut","InterRadiusRs", "OuterRadiusRs","ThinRs","Hopper", "Brightmut","Darkmut","Reddening","Saturation"
-                     , "BlackbodyIntensityExponent","RedShiftColorExponent","RedShiftIntensityExponent","ImageRotationSpeed","PolarizationAngle","HeatHaze","BackgroundBrightmut","PhotonRingBoost","PhotonRingColorTempBoost","BoostRot","JetRedShiftIntensityExponent","JetBrightmut","JetSaturation","JetShiftMax","BlendWeight"},
+                     , "BlackbodyIntensityExponent","RedShiftColorExponent","RedShiftIntensityExponent","ImageRotationSpeed","PolarizationAngle","HeatHaze","BackgroundBrightmut","PhotonRingBoost","PhotonRingColorTempBoost","BoostRot","JetRedShiftIntensityExponent","JetBrightmut","JetSaturation","JetShiftMax","BlendWeight","DiskShiftMax"},
         .Set = 0,
         .Binding = 1,
         .Usage = vk::DescriptorType::eUniformBuffer
@@ -2224,7 +2225,7 @@ std::uint64_t FApplication::ExecuteMainRender(std::uint64_t maxFrames, bool smok
                     // 如果是最后一帧，将结果拷贝到主机的 Staging Buffer
                     if (i == AccumulationFrames)
                     {
-                        // 此时 HistoryAttachment 已经包含了最纯净的累积 HDR 物理数值，绕过后续的 Blend 和 Bloom
+                        // Read the accumulated linear HDR before Bloom and display mapping.
                         vk::ImageMemoryBarrier2 copySrcBarrier(
                             vk::PipelineStageFlagBits2::eFragmentShader, vk::AccessFlagBits2::eShaderRead,
                             vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead,
@@ -2257,10 +2258,10 @@ std::uint64_t FApplication::ExecuteMainRender(std::uint64_t maxFrames, bool smok
                     _VulkanContext->WaitIdle();
                 } // 结束多帧混合循环
 
-                // 5. 保存当前任务截图 (无损保存为 .hdr 浮点文件)
+                // 5. 保存当前任务的场景线性截图
                 void* data = device.mapMemory(stagingMemory, 0, bufferSize, vk::MemoryMapFlags());
 
-                // 将显存中读取的 FP16 数据转换为 FP32 (Standard float)
+                // Unpack the scene-linear RGB from the FP16 history buffer.
                 uint16_t* fp16_pixels = static_cast<uint16_t*>(data);
                 float* fp32_pixels = new float[3840 * 2160 * 3]; // HDR 文件通常只存 RGB 三通道
 
@@ -2415,10 +2416,9 @@ std::uint64_t FApplication::ExecuteMainRender(std::uint64_t maxFrames, bool smok
                 BlackHoleArgs.Brightmut = 1.0;
                 BlackHoleArgs.Darkmut = 0.5;
                 BlackHoleArgs.Reddening = 0.3;
-                BlackHoleArgs.Saturation = 0.5;
+                BlackHoleArgs.Saturation = 0.0;
                 //BlackHoleArgs.Darkmut = 0.0;
                 //BlackHoleArgs.Reddening = 0.0;
-                //BlackHoleArgs.Saturation = 0.0;
                 BlackHoleArgs.BlackbodyIntensityExponent = 1.0;
                 //BlackHoleArgs.BlackbodyIntensityExponent = 4.0;
                 BlackHoleArgs.RedShiftColorExponent = 1.0;
@@ -2426,7 +2426,7 @@ std::uint64_t FApplication::ExecuteMainRender(std::uint64_t maxFrames, bool smok
                 BlackHoleArgs.ImageRotationSpeed = 0.00765619656 * (3.06 / 3.0);
                 BlackHoleArgs.PolarizationAngle = 0.0;
                 BlackHoleArgs.HeatHaze = 0.0;
-                BlackHoleArgs.BackgroundBrightmut = 2.0;
+                BlackHoleArgs.BackgroundBrightmut = 1.0;
                 //BlackHoleArgs.BackgroundBrightmut = 0.0;
                 BlackHoleArgs.PhotonRingBoost = 0.0;
                 BlackHoleArgs.PhotonRingColorTempBoost = 0.0;
@@ -3766,6 +3766,7 @@ void FApplication::DumpArgsToJson(const std::string& filepath)
     DUMP_B(BlackbodyIntensityExponent);
     DUMP_B(RedShiftColorExponent);
     DUMP_B(RedShiftIntensityExponent);
+    DUMP_B(DiskShiftMax);
     DUMP_B(HeatHaze);
     DUMP_B(BackgroundBrightmut);
     DUMP_B(PhotonRingBoost);

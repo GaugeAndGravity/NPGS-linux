@@ -1,6 +1,8 @@
 #version 450
 #pragma shader_stage(compute)
 
+#include "Common/SceneRgbStorage.glsl"
+
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(push_constant) uniform PushConstant
@@ -144,5 +146,5 @@ void main()
     FragColor = vec4(GaussBlur(FragUv, ibHorizontal), 1.0);
 #endif
 
-    imageStore(iStorageImage, TexelCoord, FragColor);
+    imageStore(iStorageImage, TexelCoord, vec4(min(FragColor.rgb, vec3(kFp16Max)), FragColor.a));
 }

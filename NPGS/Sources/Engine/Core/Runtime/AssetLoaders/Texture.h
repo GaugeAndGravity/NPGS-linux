@@ -123,6 +123,8 @@ public:
     using Base = FTextureBase;
     using Base::Base;
 
+    enum class EPng16Transfer { kDefault, kPq };
+
     FTextureCube(const std::string& Filename, vk::Format InitialFormat, vk::Format FinalFormat,
                  vk::ImageCreateFlags Flags = {}, bool bGenerateMipmaps = true, bool bFlipVertically = true);
 
@@ -133,11 +135,13 @@ public:
                  vk::ImageUsageFlags Usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled);
 
     FTextureCube(const VmaAllocationCreateInfo& AllocationCreateInfo, const std::string& Filename, vk::Format InitialFormat,
-                 vk::Format FinalFormat, vk::ImageCreateFlags Flags = {}, bool bGenerateMipmaps = true, bool bFlipVertically = true);
+                 vk::Format FinalFormat, vk::ImageCreateFlags Flags = {}, bool bGenerateMipmaps = true,
+                 bool bFlipVertically = true, EPng16Transfer Png16Transfer = EPng16Transfer::kDefault);
 
     FTextureCube(VmaAllocator Allocator, const VmaAllocationCreateInfo& AllocationCreateInfo, const std::string& Filename,
                  vk::Format InitialFormat, vk::Format FinalFormat, vk::ImageCreateFlags Flags = {},
-                 bool bGenerateMipmaps = true, bool bFlipVertically = true);
+                 bool bGenerateMipmaps = true, bool bFlipVertically = true,
+                 EPng16Transfer Png16Transfer = EPng16Transfer::kDefault);
 
     FTextureCube(const FTextureCube&) = delete;
     FTextureCube(FTextureCube&& Other) noexcept;
@@ -154,7 +158,8 @@ private:
                        vk::ImageCreateFlags Flags, bool bGenerateMipmaps, bool bFlipVertically);
 
     void CreateCubemap(const std::array<std::string, 6>& Filenames, vk::Format InitialFormat, vk::Format FinalFormat,
-                       vk::ImageCreateFlags Flags, bool bGenerateMipmaps, bool bFlipVertically);
+                       vk::ImageCreateFlags Flags, bool bGenerateMipmaps, bool bFlipVertically, EPng16Transfer Png16Transfer);
+    static FImageData LoadPqPng(const std::string& Filename, bool bFlipVertically);
 
     void CreateCubemap(const std::byte* Sources, vk::Extent2D Extent, vk::Format InitialFormat,
                        vk::Format FinalFormat, vk::ImageCreateFlags Flags, bool bGenerateMipmaps);

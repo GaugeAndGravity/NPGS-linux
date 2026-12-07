@@ -15,6 +15,12 @@ vec3 Saturate(vec3 x)
     return clamp(x, vec3(0.0), vec3(1.0));
 }
 
+vec3 LinearToSrgb(vec3 Color)
+{
+    return mix(1.055 * pow(Color, vec3(1.0 / 2.4)) - 0.055, 12.92 * Color,
+               lessThanEqual(Color, vec3(0.0031308)));
+}
+
 vec4 Cubic(float x)
 {
     float x2 = x  * x;
@@ -120,9 +126,10 @@ void main()
     Color = mix(Color, Color * Color * (3.0 - 2.0 * Color), vec3(1.0));
     Color = pow(Color, vec3(1.3, 1.20, 1.0));
     
-    Color = Saturate(Color * 1.01);
+    Color = Saturate(Color);
     
-    Color = pow(Color, vec3(0.7 / 2.2));
+    Color = pow(Color, vec3(0.7));
 
-    FragColor = vec4(Color, 1.0);
+    // The presentation attachment is UNORM, so encode once in this pass.
+    FragColor = vec4(LinearToSrgb(Color), 1.0);
 }

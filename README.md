@@ -4,10 +4,23 @@
 
 ## 核心能力
 
+### 原版已有
+
 - 克尔–纽曼时空光线追踪：旋转带电黑洞、内外视界、能层、奇环与最大延拓。
 - 吸积盘、相对论喷流、引力透镜、多普勒频移、引力红移与热浪折射。
 - 基于 Walker–Penrose 常数的偏振态演化。
 - 绕转、自由与测地线相机，以及可交互的参数界面。
+
+### 本 fork 新增
+
+- 支持 HDR 天空盒：将 RGB16 PNG 的 PQ 编码解码为 `0–10000` 的场景线性 RGB，保留亮星的强度差异。
+- 相比上游，体积合成、时域抗锯齿和 Bloom 在线性 HDR 空间计算，扩大了渲染管线的光照动态范围；最终经色调映射输出 SDR sRGB。
+
+本 fork 的默认天空盒使用 [2MASS](https://irsa.ipac.caltech.edu/Missions/2mass.html) 巡天观测数据，通过 [GR-raytracing](https://gitea.phy-yingjie.wang/wyj/GR-raytracing) 制作，呈现更接近真实观测的星空。
+
+![克尔黑洞、吸积盘与 2MASS HDR 天空盒的渲染截图](doc/images/hdr-skybox.png)
+
+*相信即便被引力透镜扭曲了，各位也能一眼认出猎户座*
 
 ## 环境
 

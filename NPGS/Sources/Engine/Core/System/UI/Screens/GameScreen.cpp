@@ -167,6 +167,7 @@ void GameScreen::OnEnter()
         menu->AddThrottle("BlackbodyIntensityExponent", &BlackHoleArgs.BlackbodyIntensityExponent);
         menu->AddThrottle("RedShiftColorExponent", &BlackHoleArgs.RedShiftColorExponent);
         menu->AddThrottle("RedShiftIntensityExponent", &BlackHoleArgs.RedShiftIntensityExponent);
+        menu->AddLinear("DiskShiftMax", &BlackHoleArgs.DiskShiftMax, 1.0f, 64.0f);
         menu->AddThrottle("ImageRotationSpeed", &BlackHoleArgs.ImageRotationSpeed);
 
         menu->AddLinear("PolarizationAngle", &BlackHoleArgs.PolarizationAngle,0.0f, 6.28318530716f);

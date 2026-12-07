@@ -6,13 +6,13 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
-#include <ranges>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
 #include <utility>
 
 #include <gli/gli.hpp>
+#include <glm/gtc/packing.hpp>
 #include <stb_image.h>
 
 #include "Engine/Core/Runtime/AssetLoaders/GetAssetFullPath.h"
@@ -25,6 +25,40 @@ _ASSET_BEGIN
 
 namespace
 {
+    bool IsRgb16Png(const std::string& Filename)
+    {
+        constexpr std::array<unsigned char, 16> PngIhdrPrefix{
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 'I', 'H', 'D', 'R'
+        };
+        std::array<unsigned char, 26> Header{};
+        std::ifstream File(Filename, std::ios::binary);
+        return File.read(reinterpret_cast<char*>(Header.data()), Header.size()) &&
+               std::equal(PngIhdrPrefix.begin(), PngIhdrPrefix.end(), Header.begin()) &&
+               Header[24] == 16 && Header[25] == 2; // IHDR bit depth and truecolor type
+    }
+
+    const auto& PqToLinearHalf()
+    {
+        // SMPTE ST 2084 EOTF applied to each RGB channel in scene-linear units.
+        static const auto Table = []
+        {
+            constexpr double M1 = 2610.0 / 16384.0;
+            constexpr double M2 = 2523.0 / 32.0;
+            constexpr double C1 = 3424.0 / 4096.0;
+            constexpr double C2 = 2413.0 / 128.0;
+            constexpr double C3 = 2392.0 / 128.0;
+            std::array<std::uint16_t, 65536> Values{};
+            for (std::size_t Code = 0; Code < Values.size(); ++Code)
+            {
+                const double Signal = std::pow(static_cast<double>(Code) / (Values.size() - 1), 1.0 / M2);
+                const double Linear = 10000.0 * std::pow(std::max(Signal - C1, 0.0) / (C2 - C3 * Signal), 1.0 / M1);
+                Values[Code] = glm::packHalf1x16(static_cast<float>(Linear));
+            }
+            return Values;
+        }();
+        return Table;
+    }
+
     std::uint32_t CalculateMipLevels(vk::Extent3D Extent)
     {
         return static_cast<std::uint32_t>(
@@ -181,10 +215,10 @@ namespace
 
             vk::ImageMemoryBarrier2 InitImageBarrier(
                 vk::PipelineStageFlagBits2::eTransfer,
-                vk::AccessFlagBits2::eNone,
+                vk::AccessFlagBits2::eTransferWrite,
                 vk::PipelineStageFlagBits2::eTransfer,
                 vk::AccessFlagBits2::eTransferRead,
-                vk::ImageLayout::eUndefined,
+                vk::ImageLayout::eTransferDstOptimal,
                 vk::ImageLayout::eTransferSrcOptimal,
                 vk::QueueFamilyIgnored,
                 vk::QueueFamilyIgnored,
@@ -290,7 +324,7 @@ namespace
 
             vk::ImageMemoryBarrier2 FinalTransitionBarrier(
                 vk::PipelineStageFlagBits2::eTransfer,
-                vk::AccessFlagBits2::eNone,
+                vk::AccessFlagBits2::eTransferWrite,
                 FinalBarrier.kPipelineStageFlags,
                 FinalBarrier.kAccessFlags,
                 vk::ImageLayout::eTransferSrcOptimal,
@@ -326,7 +360,7 @@ FTextureBase::FImageData FTextureBase::LoadImage(const auto* Source, std::size_t
 
     Graphics::FFormatInfo FormatInfo = Graphics::GetFormatInfo(ImageFormat);
 
-    stbi_set_flip_vertically_on_load(bFlipVertically);
+    stbi_set_flip_vertically_on_load_thread(bFlipVertically);
 
     if constexpr (std::is_same_v<decltype(Source), const char*>)
     {
@@ -432,8 +466,9 @@ FTextureBase::FImageData FTextureBase::LoadImage(const auto* Source, std::size_t
 
     FImageData ImageData;
     ImageData.Extent = vk::Extent3D(ImageWidth, ImageHeight, ImageDepth);
-    ImageData.Data   = std::move(std::vector<std::byte>(static_cast<std::byte*>(ImageDataPtr),
-        static_cast<std::byte*>(ImageDataPtr) + ImageWidth * ImageHeight * ImageDepth * FormatInfo.PixelSize));
+    std::unique_ptr<void, decltype(&stbi_image_free)> Pixels(ImageDataPtr, stbi_image_free);
+    const auto* Bytes = static_cast<const std::byte*>(Pixels.get());
+    ImageData.Data.assign(Bytes, Bytes + std::size_t(ImageWidth) * ImageHeight * ImageDepth * FormatInfo.PixelSize);
 
     return ImageData;
 }
@@ -883,33 +918,40 @@ FTextureCube::FTextureCube(vk::Extent2D Extent, vk::Format Format, vk::ImageCrea
 
 FTextureCube::FTextureCube(const VmaAllocationCreateInfo& AllocationCreateInfo, const std::string& Filename,
                            vk::Format InitialFormat, vk::Format FinalFormat, vk::ImageCreateFlags Flags,
-                           bool bGenerateMipmaps, bool bFlipVertically)
+                           bool bGenerateMipmaps, bool bFlipVertically, EPng16Transfer Png16Transfer)
     : FTextureCube(Graphics::FVulkanContext::GetClassInstance()->GetVmaAllocator(), AllocationCreateInfo,
-                   Filename, InitialFormat, FinalFormat, Flags, bGenerateMipmaps, bFlipVertically)
+                   Filename, InitialFormat, FinalFormat, Flags, bGenerateMipmaps, bFlipVertically, Png16Transfer)
 {
 }
 
 FTextureCube::FTextureCube(VmaAllocator Allocator, const VmaAllocationCreateInfo& AllocationCreateInfo,
                            const std::string& Filename, vk::Format InitialFormat, vk::Format FinalFormat,
-                           vk::ImageCreateFlags Flags, bool bGenerateMipmaps, bool bFlipVertically)
+                           vk::ImageCreateFlags Flags, bool bGenerateMipmaps, bool bFlipVertically, EPng16Transfer Png16Transfer)
     : Base(Allocator, &AllocationCreateInfo), _StagingBufferPool(Graphics::FStagingBufferPool::GetInstance())
 {
     std::string FullPath = GetAssetFullPath(EAssetType::kTexture, Filename);
     if (std::filesystem::is_directory(FullPath))
     {
-        std::array<std::string, 6> Filenames{ "PosX", "NegX", "PosY", "NegY", "PosZ", "NegZ" };
-        std::size_t Index = 0;
+        constexpr std::array<std::string_view, 6> FaceNames{ "PosX", "NegX", "PosY", "NegY", "PosZ", "NegZ" };
+        std::array<std::string, 6> Filenames;
         for (const auto& Entry : std::filesystem::directory_iterator(FullPath))
         {
-            if (Entry.is_regular_file())
-            {
-                std::string Extension = Entry.path().extension().string();
-                Filenames[Index] = Filename + "/" + Filenames[Index] + Extension;
-            }
-            ++Index;
+            if (!Entry.is_regular_file())
+                continue;
+            const auto Face = std::ranges::find(FaceNames, Entry.path().stem().string());
+            if (Face == FaceNames.end())
+                continue;
+            auto& FacePath = Filenames[Face - FaceNames.begin()];
+            if (!FacePath.empty())
+                throw std::runtime_error("Duplicate cubemap face: " + Entry.path().string());
+            FacePath = Entry.path().string();
         }
 
-        CreateCubemap(Filenames, InitialFormat, FinalFormat, Flags, bGenerateMipmaps, bFlipVertically);
+        for (std::size_t i = 0; i < Filenames.size(); ++i)
+            if (Filenames[i].empty())
+                throw std::runtime_error(std::format("Missing cubemap face {} in {}", FaceNames[i], FullPath));
+
+        CreateCubemap(Filenames, InitialFormat, FinalFormat, Flags, bGenerateMipmaps, bFlipVertically, Png16Transfer);
     }
     else
     {
@@ -975,48 +1017,110 @@ void FTextureCube::CreateCubemap(const std::string& Filename, vk::Format Initial
     _StagingBufferPool->ReleaseBuffer(StagingBuffer);
 }
 
-void FTextureCube::CreateCubemap(const std::array<std::string, 6>& Filenames, vk::Format InitialFormat,
-                                 vk::Format FinalFormat, vk::ImageCreateFlags Flags, bool bGenerateMipmaps, bool bFlipVertically)
+FTextureBase::FImageData FTextureCube::LoadPqPng(const std::string& Filename, bool bFlipVertically)
 {
-    std::array<FImageData, 6> FaceImages;
+    int Width = 0;
+    int Height = 0;
+    stbi_set_flip_vertically_on_load_thread(bFlipVertically);
+    std::unique_ptr<stbi_us, decltype(&stbi_image_free)> Pixels(
+        stbi_load_16(Filename.c_str(), &Width, &Height, nullptr, STBI_rgb_alpha), stbi_image_free);
+    if (!Pixels)
+        throw std::runtime_error("Failed to load PQ cubemap face: " + Filename);
 
-    for (int i = 0; i != 6; ++i)
+    const auto& LinearHalf = PqToLinearHalf();
+    const auto Opaque = glm::packHalf1x16(1.0f);
+    const std::size_t ComponentCount = std::size_t(Width) * Height * STBI_rgb_alpha;
+    auto* Samples = Pixels.get();
+    for (std::size_t i = 0; i < ComponentCount; i += STBI_rgb_alpha)
     {
-        FaceImages[i] = LoadImage(GetAssetFullPath(EAssetType::kTexture, Filenames[i]).c_str(), 0, InitialFormat, bFlipVertically);
-
-        if (i == 0)
-        {
-            _ImageExtent = vk::Extent2D(FaceImages[i].Extent.width, FaceImages[i].Extent.height);
-        }
-        else if (FaceImages[i].Extent.width != _ImageExtent.width || FaceImages[i].Extent.height != _ImageExtent.height)
-        {
-            NpgsCoreError("Cubemap faces must have same dimensions. Face {} has different size.", i);
-            return;
-        }
+        Samples[i]     = LinearHalf[Samples[i]];
+        Samples[i + 1] = LinearHalf[Samples[i + 1]];
+        Samples[i + 2] = LinearHalf[Samples[i + 2]];
+        Samples[i + 3] = Samples[i + 3] == 0 ? 0 : Opaque; // RGB PNG may have a tRNS color key.
     }
 
-    vk::DeviceSize FaceSize  = _ImageExtent.width * _ImageExtent.height * Graphics::GetFormatInfo(InitialFormat).PixelSize;
-    vk::DeviceSize TotalSize = FaceSize * 6;
+    FImageData ImageData;
+    ImageData.Extent = vk::Extent3D(Width, Height, 1);
+    const auto* Bytes = reinterpret_cast<const std::byte*>(Samples);
+    ImageData.Data.assign(Bytes, Bytes + ComponentCount * sizeof(stbi_us));
+    return ImageData;
+}
 
-    std::vector<std::byte> CubemapData;
-    CubemapData.reserve(TotalSize);
-    for (int i = 0; i != 6; ++i)
+void FTextureCube::CreateCubemap(const std::array<std::string, 6>& Filenames, vk::Format InitialFormat,
+                                 vk::Format FinalFormat, vk::ImageCreateFlags Flags, bool bGenerateMipmaps,
+                                 bool bFlipVertically, EPng16Transfer Png16Transfer)
+{
+    const bool bDecodePq = Png16Transfer == EPng16Transfer::kPq && IsRgb16Png(Filenames.front());
+    if (Png16Transfer == EPng16Transfer::kPq &&
+        std::any_of(Filenames.begin() + 1, Filenames.end(), [bDecodePq](const auto& Path) { return IsRgb16Png(Path) != bDecodePq; }))
     {
-        CubemapData.append_range(FaceImages[i].Data | std::views::as_rvalue);
+        throw std::runtime_error("PQ cubemaps require six RGB16 PNG faces: " + Filenames.front());
+    }
+    if (bDecodePq)
+    {
+        InitialFormat = FinalFormat = vk::Format::eR16G16B16A16Sfloat;
+        auto Required = vk::FormatFeatureFlagBits::eSampledImage | vk::FormatFeatureFlagBits::eSampledImageFilterLinear |
+                        vk::FormatFeatureFlagBits::eTransferSrc | vk::FormatFeatureFlagBits::eTransferDst;
+        if (bGenerateMipmaps)
+            Required |= vk::FormatFeatureFlagBits::eBlitSrc | vk::FormatFeatureFlagBits::eBlitDst;
+        const auto Device = Graphics::FVulkanContext::GetClassInstance()->GetPhysicalDevice();
+        if ((Device.getFormatProperties(InitialFormat).optimalTilingFeatures & Required) != Required)
+            throw std::runtime_error("GPU lacks RGBA16F format features required for PQ cubemap: " + Filenames.front());
     }
 
-    VmaAllocationCreateInfo StagingCreateInfo{ .usage = VMA_MEMORY_USAGE_CPU_TO_GPU };
-    VmaAllocationCreateInfo* AllocationCreateInfo = _Allocator ? &StagingCreateInfo : nullptr;
+    const auto LoadFace = [&](const std::string& Path)
+    {
+        return bDecodePq ? LoadPqPng(Path, bFlipVertically) : LoadImage(Path.c_str(), 0, InitialFormat, bFlipVertically);
+    };
+    auto FirstFace = LoadFace(Filenames.front());
+    const auto Extent = FirstFace.Extent;
+    if (Extent.width == 0 || Extent.width != Extent.height || Extent.depth != 1)
+        throw std::runtime_error("Cubemap faces must be nonempty square images: " + Filenames.front());
+    const vk::DeviceSize FaceSize = vk::DeviceSize(Extent.width) * Extent.height * Graphics::GetFormatInfo(InitialFormat).PixelSize;
 
-    auto* StagingBuffer = _StagingBufferPool->AcquireBuffer(TotalSize, AllocationCreateInfo);
-    StagingBuffer->SubmitBufferData(0, 0, TotalSize, CubemapData.data());
+    std::vector<std::byte> CubemapData = std::move(FirstFace.Data);
+    if (CubemapData.size() != FaceSize)
+        throw std::runtime_error("Invalid cubemap face data size: " + Filenames.front());
+    CubemapData.reserve(FaceSize * Filenames.size());
+    for (std::size_t i = 1; i < Filenames.size(); ++i)
+    {
+        auto Face = LoadFace(Filenames[i]);
+        if (Face.Extent != Extent || Face.Data.size() != FaceSize)
+            throw std::runtime_error("Invalid cubemap face dimensions or data size: " + Filenames[i]);
+        CubemapData.insert(CubemapData.end(), Face.Data.begin(), Face.Data.end());
+    }
 
-    vk::ImageCreateFlags CubeFlags = Flags | vk::ImageCreateFlagBits::eCubeCompatible;
+    const auto CubeFlags = Flags | vk::ImageCreateFlagBits::eCubeCompatible;
+    const auto Upload = [&](Graphics::FStagingBuffer& StagingBuffer)
+    {
+        StagingBuffer.SubmitBufferData(0, 0, CubemapData.size(), CubemapData.data());
+        CreateTextureInternal(&StagingBuffer, InitialFormat, FinalFormat, vk::ImageType::e2D, vk::ImageViewType::eCube,
+                              Extent, CubeFlags, Filenames.size(), bGenerateMipmaps);
+    };
 
-    CreateTextureInternal(StagingBuffer, InitialFormat, FinalFormat, vk::ImageType::e2D, vk::ImageViewType::eCube,
-                          vk::Extent3D(_ImageExtent.width, _ImageExtent.height, 1), CubeFlags, 6, bGenerateMipmaps);
+    if (bDecodePq)
+    {
+        // Cube upload waits for the GPU; free the one-off allocation instead of pooling it.
+        const VmaAllocationCreateInfo StagingCreateInfo{
+            .flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT,
+            .usage = VMA_MEMORY_USAGE_CPU_TO_GPU
+        };
+        Graphics::FStagingBuffer StagingBuffer = _Allocator
+            ? Graphics::FStagingBuffer(_Allocator, StagingCreateInfo,
+                  vk::BufferCreateInfo({}, CubemapData.size(), vk::BufferUsageFlagBits::eTransferSrc))
+            : Graphics::FStagingBuffer(CubemapData.size());
+        Upload(StagingBuffer);
+    }
+    else
+    {
+        VmaAllocationCreateInfo StagingCreateInfo{ .usage = VMA_MEMORY_USAGE_CPU_TO_GPU };
+        auto Release = [this](Graphics::FStagingBuffer* Buffer) { _StagingBufferPool->ReleaseBuffer(Buffer); };
+        std::unique_ptr<Graphics::FStagingBuffer, decltype(Release)> StagingBuffer(
+            _StagingBufferPool->AcquireBuffer(CubemapData.size(), _Allocator ? &StagingCreateInfo : nullptr), Release);
+        Upload(*StagingBuffer);
+    }
 
-    _StagingBufferPool->ReleaseBuffer(StagingBuffer);
+    _ImageExtent = vk::Extent2D(Extent.width, Extent.height);
 }
 
 void FTextureCube::CreateCubemap(const std::byte* Sources, vk::Extent2D Extent, vk::Format InitialFormat,

@@ -112,6 +112,7 @@ struct FBlackHoleArgs
     float JetSaturation;
     float JetShiftMax;
     float BlendWeight;
+    float DiskShiftMax = 16.0f;
 };
 
 struct FMatrices
@@ -212,7 +213,8 @@ static_assert(offsetof(FBlackHoleArgs, JetBrightmut) == 368);
 static_assert(offsetof(FBlackHoleArgs, JetSaturation) == 372);
 static_assert(offsetof(FBlackHoleArgs, JetShiftMax) == 376);
 static_assert(offsetof(FBlackHoleArgs, BlendWeight) == 380);
-static_assert(sizeof(FBlackHoleArgs) == 384);
+static_assert(offsetof(FBlackHoleArgs, DiskShiftMax) == 384);
+static_assert(sizeof(FBlackHoleArgs) == 388);
 static_assert(offsetof(FMatrices, View) == 0);
 static_assert(offsetof(FMatrices, Projection) == 64);
 static_assert(offsetof(FMatrices, LightSpaceMatrix) == 128);

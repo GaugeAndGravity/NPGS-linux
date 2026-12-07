@@ -1,5 +1,10 @@
 # Stage each file as a real build output. Never use checked-out .spv binaries.
 set(_asset_root "${PROJECT_SOURCE_DIR}/NPGS/Assets")
+# In existing build trees, the old JPEGs would conflict with the replacement PNG faces.
+foreach(_face IN ITEMS PosX NegX PosY NegY PosZ NegZ)
+    file(REMOVE "${NPGS_RESOURCE_DIR}/Textures/Universe0Skybox/${_face}.jpg")
+endforeach()
+
 file(GLOB_RECURSE _assets CONFIGURE_DEPENDS LIST_DIRECTORIES false
     RELATIVE "${_asset_root}" "${_asset_root}/*")
 list(FILTER _assets EXCLUDE REGEX "^Shaders/")
