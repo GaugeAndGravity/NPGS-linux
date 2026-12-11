@@ -13,6 +13,7 @@
 | `NPGS/Assets/` | UI、翻译、纹理和数据表 |
 | `cmake/` | 依赖检测、资源部署、着色器规则与检查 |
 | `tests/` | CPU 回归、资源 / SPIR-V / CLI 检查和 Wayland 测试 |
+| `benchmarks/scenes/` | 静态渲染性能测量的基准场景 |
 
 应用由 GLFW 创建原生 Wayland 窗口，使用 Vulkan 1.4 渲染。主管线采用 KN 预通道、合成、Bloom 与混合；共享 offscreen 资源通过前帧 fence 等待串行复用。
 
@@ -111,6 +112,50 @@ X、Y 轴分别在 \(u\in[0.12,0.46]\)、\(v\in[0.10,0.38]\) 内等距取点；Z
 `NPGS_TEST_WAYLAND=ON` 会启用实际创建窗口、执行渲染与缩放的 `npgs-wayland` 测试，需要可用的 Wayland 会话和 Vulkan 设备。
 
 有限帧运行以成功 present 计数；缩放测试需要实际 framebuffer 变化、swapchain 重建及重建后的 present。测试尺寸由 compositor 最终决定。人工检查应覆盖画面、中文 UI、相机、键鼠、缩放、关闭和截图。
+
+## 静态场景性能测量
+
+在 Wayland 会话中，从仓库根目录运行：
+
+```sh
+./build/release/bin/npgs --measure benchmarks/scenes/mid-disk-equatorial.json --output result.json \
+  --width 1920 --height 1080 --warmup-frames 60 --frames-per-sample 1 --samples 300
+```
+
+目标分辨率默认是 `1280×960`。三个采样参数的默认值依次是 `60`、`1`、`250`。Debug 也支持同一入口；比较性能时使用相同构建类型，通常用 Release。
+
+`--output` 指定本次测量结果的保存路径。结果中的 `scene` 记录生效参数，`resolution_px` 记录实际渲染尺寸，`present_mode` 记录实际呈现模式。`validation` 表示应用是否通过 `--validation` 显式请求 Khronos 验证层。
+
+### 场景参数
+
+- `position_rs` 是相机相对黑洞中心的位置，以 Schwarzschild 半径为单位。`forward` 和 `up` 是世界坐标方向，`fov_deg` 是水平视场角。普通相机使用世界 `+Y` 作为盘法向和自旋正向。
+- `camera.tetrad` 可替代 `forward` 和 `up`。填写 `coordinates`（`"ingoing"` 或 `"outgoing"`）、四速度 `u` 和对应相机局部 `+X/+Y/+Z` 的三个空间基向量 `e1/e2/e3`；镜头中心沿局部 `-Z`。向量分量按 Kerr–Schild 坐标的 `[x, y, z, t]` 排列，标架应在 `position_rs` 和 `black_hole.time_rs` 指定的同一坐标分支和时空点上正交归一。
+- 自定义文件的 `black_hole`、`disk` 和 `render` 中未填的参数沿用程序默认值。`disk.texture` 设为 `null` 明确选择体积盘，也可填写 `Assets/Textures/Disk/` 下的文件名来使用图片盘。选择图片盘会将 `thickness_rs` 和 `hopper` 设为 `0`，并关闭预通道；显式设置的 `render.prepass` 可以覆盖预通道状态。
+
+### 计时与尺寸
+
+- `frame_time_ms` 按采样顺序记录毫秒值。`--frames-per-sample` 为 1 时记录逐帧间隔，大于 1 时记录每组连续帧的平均间隔。通常两端都是应用侧 `present` 成功返回的时刻；预热为 `0` 时，首组从目标尺寸下首帧的事件处理和共享资源 fence 等待之后开始计时。帧间隔包含 CPU 工作和等待，不代表 GPU 独占耗时或画面实际显示时刻。
+- 测量跳过交互界面更新和 ImGui 绘制，仍执行共享渲染流程中的 UI 背景模糊。启动仍需正常的 UI 字体和资源。
+- Wayland 最终决定窗口大小。为了避免无限等待，初始化阶段对首个可绘制 framebuffer 设置约 15 秒的等待上限；进入渲染循环后另有约 15 秒等待 `--width`、`--height` 指定的实际渲染尺寸。只有目标尺寸下成功呈现的帧计入预热；如果预热已开始后中断，预热计数和目标尺寸等待期限重新开始。正式采样期间尺寸变化或交换链重建会使本次测量失败。
+
+### 仓库自带场景
+
+[`benchmarks/scenes/`](../benchmarks/scenes/) 下的场景显式填写所有可配置的场景参数，避免程序默认值变化影响基线。新增场景参数时，同步在这些文件中指定取值。
+
+| 场景 | 相机坐标距离 | 视图 | 吸积率（爱丁顿吸积率倍数） |
+| --- | ---: | --- | ---: |
+| `far-no-disk.json` | 100 Rs | 远景，朝向黑洞，无盘 | 0 |
+| `mid-no-disk.json` | 32 Rs | 赤道面视角，无盘，作为同视角对照 | 0 |
+| `mid-disk-equatorial.json` | 32 Rs | 从盘外沿赤道面看体积盘 | 0.03 |
+| `near-disk-inclined.json` | 4 Rs | 从盘面上方斜视内盘，使用显式标架 | 0.03 |
+| `near-shadow-edge.json` | 4 Rs | 3° FOV 对准理论阴影边界，覆盖在光子球附近绕转的光线 | 0 |
+| `naked-ring.json` | 约 1.36 Rs | 自旋参数 1.2、无视界，镜头朝向裸奇环附近 | 0 |
+| `between-horizons.json` | 0.55 Rs | 落体观察者位于外视界与内视界之间 | 0 |
+| `inside-inner-horizon.json` | 0.12 Rs | 落体观察者位于内视界以内 | 0 |
+
+两份有盘场景使用相同的 Schwarzschild 黑洞、体积盘参数和吸积率，并关闭喷流。赤道面视角覆盖沿盘面穿行的光线；近景斜视覆盖从盘面上方穿入内盘的光线。斜视场景的观察者四速度相对当地静止观察者径向向内 `0.35c`，测量时相机位置固定。
+
+阴影边缘场景使用 Schwarzschild 临界光线在相机处的入射角设置指向，并关闭阴影剔除。两个内部场景使用同一个 Kerr 黑洞（外、内视界分别在 `0.8 Rs` 与 `0.2 Rs`），开启最大延拓；标架取自沿自旋轴从无穷远静止落入的观察者，镜头斜向落入方向。两份文件各固定一个位置和对应的瞬时四速度。
 
 ## 辅助生成工具
 

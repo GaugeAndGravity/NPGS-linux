@@ -89,6 +89,7 @@ if(NPGS_BUILD_APPLICATION)
         ExternalImpl/stb_impl.cpp
         ExternalImpl/vma_impl.cpp
         Program/Application.cpp
+        Program/FrameMeasurement.cpp
         Program/main.cpp
         Program/Universe.cpp
         stdafx.cpp
@@ -100,6 +101,7 @@ if(NPGS_BUILD_APPLICATION)
     target_include_directories(npgs PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/NPGS/Sources")
     target_link_libraries(npgs PRIVATE npgs_dependencies)
     target_compile_definitions(npgs PRIVATE
+        NPGS_BUILD_TYPE="$<CONFIG>"
         GLM_ENABLE_EXPERIMENTAL GLM_FORCE_INTRINSICS GLM_FORCE_ALIGNED_GENTYPES
         NPGS_BUILD_ASSET_DIR="${NPGS_RESOURCE_DIR}"
         NPGS_INSTALL_ASSET_DIR="${NPGS_INSTALL_RESOURCE_DIR}"

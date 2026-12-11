@@ -10,7 +10,7 @@ _NPGS_BEGIN
 _SYSTEM_BEGIN
 _UI_BEGIN
 
-MainMenuScreen::MainMenuScreen(AppContext& context) : IScreen(context)
+MainMenuScreen::MainMenuScreen(const AppContext& context) : IScreen(context)
 {
     m_blocks_update = true;
 

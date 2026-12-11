@@ -9,7 +9,7 @@ _UI_BEGIN
 class MainMenuScreen : public IScreen
 {
 public:
-    MainMenuScreen(AppContext& context);
+    MainMenuScreen(const AppContext& context);
 
     void OnEnter() override;
     void OnExit() override;

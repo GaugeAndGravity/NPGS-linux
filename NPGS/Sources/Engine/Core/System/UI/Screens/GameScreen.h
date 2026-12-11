@@ -27,7 +27,7 @@ struct IntroAnimState
 class GameScreen : public IScreen
 {
 public:
-    GameScreen(AppContext& context);
+    GameScreen(const AppContext& context);
 
     void OnEnter() override;
     void OnExit() override;

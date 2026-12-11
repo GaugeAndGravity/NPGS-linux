@@ -22,7 +22,8 @@ from _acceptance import (
 
 OPTIONS = (
     "--help", "--frames", "--width", "--height", "--smoke-resize",
-    "--fullscreen", "--validation",
+    "--fullscreen", "--validation", "--measure", "--output", "--warmup-frames",
+    "--frames-per-sample", "--samples",
 )
 
 
@@ -74,6 +75,24 @@ def main():
         (["--smoke-resize"], "--smoke-resize"),
         (["--frames", "3", "--smoke-resize"], "--smoke-resize"),
     ])
+
+    measure = ["--measure", "scene.json", "--output", "result.json"]
+    invalid.extend([
+        (["--measure"], "--measure"),
+        (["--measure", "scene.json"], "used together"),
+        (["--output", "result.json"], "used together"),
+        (measure + ["--warmup-frames", "18446744073709551615"], "frame count overflows"),
+        (measure + ["--samples", "18446744073709551615"], "sample count"),
+    ])
+    for options in (["--frames", "4"], ["--smoke-resize"], ["--fullscreen"]):
+        invalid.append((measure + options, "--measure cannot be used"))
+    for option in ("--warmup-frames", "--frames-per-sample", "--samples"):
+        invalid.append(([option, "1"], "require --measure"))
+        invalid.append((measure + [option], "requires a value"))
+        invalid.append((measure + [option, "-1"], "requires an integer"))
+    for option in ("--frames-per-sample", "--samples"):
+        invalid.append((measure + [option, "0"], "requires an integer"))
+
     for options, diagnostic in invalid:
         code, stdout, stderr = command(f"{count:03d}-invalid", options)
         require(code == 2, f"{options}: expected argument exit 2, got {code}; "

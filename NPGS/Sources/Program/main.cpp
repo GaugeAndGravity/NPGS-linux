@@ -1,5 +1,6 @@
 #include "Npgs.h"
 #include "Application.h"
+#include "FrameMeasurement.h"
 
 #include <charconv>
 #include <cstdint>
@@ -25,10 +26,14 @@ struct FCommandLineOptions
     bool Validation = false;
     bool Fullscreen = false;
     bool SmokeResize = false;
+    std::string Measure;
+    std::string Output;
+    FMeasurementOptions Measurement;
 };
 
 void PrintHelp()
 {
+    constexpr FMeasurementOptions Defaults;
     std::cout
         << "Usage: NPGS [options]\n"
         << "\n"
@@ -36,25 +41,31 @@ void PrintHelp()
         << "  --frames N      Render N successfully presented frames, then exit.\n"
         << "                  Uses a 320x240 window unless dimensions are given.\n"
         << "  --smoke-resize  Exercise window/swapchain resize (requires --frames >= 4).\n"
-        << "  --width N       Window width in pixels (positive integer).\n"
-        << "  --height N      Window height in pixels (positive integer).\n"
+        << "  --measure FILE  Measure one static scene from a JSON file.\n"
+        << "  --output FILE   Write frame time samples (required with --measure).\n"
+        << "  --warmup-frames N       Unmeasured frames (default " << Defaults.WarmupFrames << ").\n"
+        << "  --frames-per-sample N   Consecutive frames to average (default " << Defaults.FramesPerSample << ").\n"
+        << "  --samples N             Number of samples (default " << Defaults.Samples << ").\n"
+        << "  --width N       Requested window width; with --measure, target render width in pixels.\n"
+        << "  --height N      Requested window height; with --measure, target render height in pixels.\n"
         << "  --validation    Request Vulkan validation (disabled by default).\n"
         << "  --fullscreen    Enable fullscreen (not allowed with --frames).\n"
         << "\n"
         << "Requires Vulkan >= 1.4 and a Wayland session (Wayland-only).\n"
-        << "Without --frames, run interactively in a 1280x960 window.\n"
+        << "Without --frames or --measure, run interactively in a 1280x960 window.\n"
         << "Example: NPGS --frames 4 --smoke-resize --width 320 --height 240\n";
 }
 
-std::uint64_t ParsePositiveInteger(std::string_view Option, std::string_view Value,
-                                   std::uint64_t Maximum)
+std::uint64_t ParseInteger(std::string_view Option, std::string_view Value,
+                           std::uint64_t Minimum, std::uint64_t Maximum)
 {
     std::uint64_t Number = 0;
     const auto Result = std::from_chars(Value.data(), Value.data() + Value.size(), Number);
     if (Value.empty() || Result.ec != std::errc{} ||
-        Result.ptr != Value.data() + Value.size() || Number == 0 || Number > Maximum)
+        Result.ptr != Value.data() + Value.size() || Number < Minimum || Number > Maximum)
     {
-        throw std::invalid_argument(std::string(Option) + " requires an integer in [1, " +
+        throw std::invalid_argument(std::string(Option) + " requires an integer in [" +
+                                    std::to_string(Minimum) + ", " +
                                     std::to_string(Maximum) + "], got '" + std::string(Value) + "'");
     }
     return Number;
@@ -65,6 +76,7 @@ FCommandLineOptions ParseCommandLine(int Argc, char* Argv[])
     FCommandLineOptions Options;
     bool WidthSpecified = false;
     bool HeightSpecified = false;
+    bool MeasurementOptionsSpecified = false;
     for (int Index = 1; Index < Argc; ++Index)
     {
         const std::string_view Argument(Argv[Index]);
@@ -84,6 +96,16 @@ FCommandLineOptions ParseCommandLine(int Argc, char* Argv[])
         {
             Options.SmokeResize = true;
         }
+        else if (Argument == "--measure" || Argument == "--output")
+        {
+            auto& Value = Argument == "--measure" ? Options.Measure : Options.Output;
+            if (++Index == Argc || std::string_view(Argv[Index]).empty() ||
+                std::string_view(Argv[Index]).starts_with("--"))
+                throw std::invalid_argument(std::string(Argument) + " requires a filename");
+            if (!Value.empty())
+                throw std::invalid_argument(std::string(Argument) + " may only be specified once");
+            Value = Argv[Index];
+        }
         else if (Argument == "--frames" || Argument == "--width" || Argument == "--height")
         {
             if (++Index == Argc)
@@ -93,7 +115,7 @@ FCommandLineOptions ParseCommandLine(int Argc, char* Argv[])
             const std::uint64_t Maximum = Argument == "--frames"
                 ? std::numeric_limits<std::uint64_t>::max()
                 : static_cast<std::uint64_t>(std::numeric_limits<int>::max());
-            const auto Value = ParsePositiveInteger(Argument, Argv[Index], Maximum);
+            const auto Value = ParseInteger(Argument, Argv[Index], 1, Maximum);
             if (Argument == "--frames")
             {
                 Options.Frames = Value;
@@ -109,12 +131,33 @@ FCommandLineOptions ParseCommandLine(int Argc, char* Argv[])
                 HeightSpecified = true;
             }
         }
+        else if (Argument == "--warmup-frames" || Argument == "--frames-per-sample" || Argument == "--samples")
+        {
+            if (++Index == Argc)
+                throw std::invalid_argument(std::string(Argument) + " requires a value");
+            const auto Value = ParseInteger(Argument, Argv[Index], Argument == "--warmup-frames" ? 0 : 1,
+                                            std::numeric_limits<std::uint64_t>::max());
+            if (Argument == "--warmup-frames")
+                Options.Measurement.WarmupFrames = Value;
+            else if (Argument == "--frames-per-sample")
+                Options.Measurement.FramesPerSample = Value;
+            else
+                Options.Measurement.Samples = Value;
+            MeasurementOptionsSpecified = true;
+        }
         else
         {
             throw std::invalid_argument("unknown argument '" + std::string(Argument) + "'");
         }
     }
 
+    if (Options.Measure.empty() != Options.Output.empty())
+        throw std::invalid_argument("--measure and --output must be used together");
+    if (Options.Measure.empty() && MeasurementOptionsSpecified)
+        throw std::invalid_argument("--warmup-frames, --frames-per-sample, and --samples require --measure");
+    if (!Options.Measure.empty() &&
+        (Options.Frames != 0 || Options.SmokeResize || Options.Fullscreen))
+        throw std::invalid_argument("--measure cannot be used with --frames, --smoke-resize, or --fullscreen");
     if (Options.SmokeResize && Options.Frames < 4)
     {
         throw std::invalid_argument("--smoke-resize requires --frames >= 4");
@@ -150,6 +193,18 @@ int main(int Argc, char* Argv[])
         }
 
         FLogger::Initialize();
+        if (!Options.Measure.empty())
+        {
+            if (std::filesystem::exists(Options.Output) &&
+                std::filesystem::equivalent(Options.Measure, Options.Output))
+                throw std::invalid_argument("--output must not overwrite the scene file");
+            const vk::Extent2D Resolution{Options.Width, Options.Height};
+            FFrameMeasurement Measurement(Options.Measure, Resolution, Options.Measurement);
+            FApplication App(Resolution, "NPGS frame measurement", false,
+                             false, Options.Validation, true);
+            App.MeasureFrames(Measurement, Options.Output);
+            return 0;
+        }
         std::uint64_t RenderedFrames = 0;
         {
             FApplication App({ Options.Width, Options.Height }, "Learn glNext FPS:", false,

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -31,6 +32,8 @@ namespace Runtime::Asset
 class FAssetManager;
 }
 
+class FFrameMeasurement;
+
 class FApplication
 {
 private:
@@ -44,19 +47,23 @@ public:
     void OnLanguageChanged();
     std::string FormatTime(double total_seconds);
     FApplication(const vk::Extent2D& WindowSize, const std::string& WindowTitle, bool bEnableVSync,
-                 bool bEnableFullscreen, bool enableValidation = false);
+                 bool bEnableFullscreen, bool enableValidation = false, bool measurementWindow = false);
     ~FApplication();
 
     void Quit();
 
     std::uint64_t ExecuteMainRender(std::uint64_t maxFrames = 0, bool smokeResize = false);
+    // Requires a window constructed with measurementWindow enabled.
+    void MeasureFrames(FFrameMeasurement& Measurement, const std::filesystem::path& Output);
     void Terminate();
     void Command(const std::string& command);
 private:
-    bool InitializeWindow();
+    template<bool Measure>
+    std::uint64_t ExecuteRender(std::uint64_t maxFrames, bool smokeResize, FFrameMeasurement* Measurement);
+    bool InitializeWindow(bool measurementWindow);
     void InitializeInputCallbacks();
     void SetCursorMode(bool disabled);
-    bool WaitForDrawableFramebuffer();
+    bool WaitForDrawableFramebuffer(bool wait = true);
     void CheckFramebufferPixelLimit() const;
     void RebuildSwapchain();
     void ProcessInput();

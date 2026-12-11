@@ -1,5 +1,6 @@
 //baopinsui的话：这个部分充满不规范的一次性代码，（因为这不是我的强项)，目前我最得意的作品请见blackhole_common.glsl
 #include "Application.h"
+#include "FrameMeasurement.h"
 #include <charconv>
 #include <cmath>
 #include <cstddef>
@@ -997,7 +998,7 @@ double calculate_KN_ISCO(double M, double a_star, double Q_star)
 }
 
 FApplication::FApplication(const vk::Extent2D& WindowSize, const std::string& WindowTitle,
-    bool bEnableVSync, bool bEnableFullscreen, bool enableValidation)
+    bool bEnableVSync, bool bEnableFullscreen, bool enableValidation, bool measurementWindow)
     :
     _VulkanContext(Grt::FVulkanContext::GetClassInstance()),
     _WindowTitle(WindowTitle),
@@ -1013,7 +1014,7 @@ FApplication::FApplication(const vk::Extent2D& WindowSize, const std::string& Wi
     try
     {
         _SmokeMaxPixels = ReadSmokeMaxPixels();
-        if (!InitializeWindow())
+        if (!InitializeWindow(measurementWindow))
         {
             throw std::runtime_error("Failed to initialize the Wayland/Vulkan application.");
         }
@@ -1176,6 +1177,20 @@ void FApplication::Command(const std::string& command)
     }
 }
 std::uint64_t FApplication::ExecuteMainRender(std::uint64_t maxFrames, bool smokeResize)
+{
+    return ExecuteRender<false>(maxFrames, smokeResize, nullptr);
+}
+
+void FApplication::MeasureFrames(FFrameMeasurement& Measurement, const std::filesystem::path& Output)
+{
+    ExecuteRender<true>(0, false, &Measurement);
+    Measurement.Write(Output, _VulkanContext->GetSwapchainCreateInfo().presentMode, _bEnableValidation);
+}
+
+// Specialize the loop at compile time so interactive frames have no measurement
+// branches, while render commands and swapchain handling stay shared.
+template<bool Measure>
+std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeResize, FFrameMeasurement* Measurement)
 {
     // Explicit opt-in guard, before UI/font upload or heavy shader initialization.
     CheckFramebufferPixelLimit();
@@ -1482,6 +1497,19 @@ std::uint64_t FApplication::ExecuteMainRender(std::uint64_t maxFrames, bool smok
     auto* PreBloomShader = AssetManager->GetAsset<Art::FShader>("PreBloom");
     auto* GaussBlurShader = AssetManager->GetAsset<Art::FShader>("GaussBlur");
     auto* BlendShader = AssetManager->GetAsset<Art::FShader>("Blend");
+    auto* NPGSTexture = AssetManager->GetAsset<Art::FTexture2D>("NPGSTexture");
+    auto* DiskTexture = NPGSTexture;
+    if constexpr (Measure)
+    {
+        const auto& Name = Measurement->GetScene().DiskTexture;
+        if (!Name.empty())
+        {
+            const auto AssetName = "DiskTex_" + Name;
+            if (std::find(g_DiskTextures.begin(), g_DiskTextures.end(), AssetName) == g_DiskTextures.end())
+                throw std::runtime_error("measurement disk texture not found: " + Name);
+            DiskTexture = AssetManager->GetAsset<Art::FTexture2D>(AssetName);
+        }
+    }
     auto* SkyFrequencyLut = AssetManager->GetAsset<Art::FTexture3D>("SkyFrequencyLut");
     auto* Background0 = AssetManager->GetAsset<Art::FTextureCube>("Background0");
     auto* Antiground0 = AssetManager->GetAsset<Art::FTextureCube>("Antiground0");
@@ -1495,7 +1523,6 @@ std::uint64_t FApplication::ExecuteMainRender(std::uint64_t maxFrames, bool smok
     auto* stage2 = AssetManager->GetAsset<Art::FTexture2D>("stage2");
     auto* stage3 = AssetManager->GetAsset<Art::FTexture2D>("stage3");
     auto* stage4 = AssetManager->GetAsset<Art::FTexture2D>("stage4");
-    auto* NPGSTexture = AssetManager->GetAsset<Art::FTexture2D>("NPGSTexture");
     Grt::FShaderResourceManager::FUniformBufferCreateInfo GameArgsCreateInfo
     {
         .Name = "GameArgs",
@@ -1554,7 +1581,7 @@ std::uint64_t FApplication::ExecuteMainRender(std::uint64_t maxFrames, bool smok
         // Prepass traces rays but does not sample the background. Its optimized
         // set 1 contains only the image-disk sampler at binding 9.
         ImageInfos.clear();
-        ImageInfos.push_back(NPGSTexture->CreateDescriptorImageInfo(Sampler));
+        ImageInfos.push_back(DiskTexture->CreateDescriptorImageInfo(Sampler));
         PrepassShader->WriteSharedDescriptors(1, 9, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
         // 2. Composite Descriptors (Set 1)
         // ----------------------------------------------------
@@ -1591,7 +1618,7 @@ std::uint64_t FApplication::ExecuteMainRender(std::uint64_t maxFrames, bool smok
         CompositeShader->WriteSharedDescriptors(1, 6, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
 
         ImageInfos.clear();
-        ImageInfos.push_back(NPGSTexture->CreateDescriptorImageInfo(Sampler));
+        ImageInfos.push_back(DiskTexture->CreateDescriptorImageInfo(Sampler));
         CompositeShader->WriteSharedDescriptors(1, 9, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
 
         ImageInfos.clear();
@@ -1850,13 +1877,15 @@ std::uint64_t FApplication::ExecuteMainRender(std::uint64_t maxFrames, bool smok
     InitHistoryFrame();
     _VulkanContext->RegisterAutoRemovedCallbacks(Grt::FVulkanContext::ECallbackType::kCreateSwapchain, "InitHistoryFrame", InitHistoryFrame);
 
-    // UI Init (保持不变)
-    System::UI::AppContext appContext{ .Application = this, .UIRenderer = _uiRenderer.get(), .GameArgs = &GameArgs, .BlackHoleArgs = &BlackHoleArgs, .GameTime = &GameTime, .TimeRate = &TimeRate, .RealityTime = &RealityTime, .ScrollSettings = &_ScrollSettings, .RKKVID = RKKVID, .stage0ID = stage0ID, .stage1ID = stage1ID, .stage2ID = stage2ID, .stage3ID = stage3ID, .stage4ID = stage4ID };
-    m_screen_manager = std::make_unique<System::UI::ScreenManager>();
-    m_screen_manager->RegisterScreen("Game", std::make_shared<System::UI::GameScreen>(appContext));
-    m_screen_manager->RegisterScreen("MainMenu", std::make_shared<System::UI::MainMenuScreen>(appContext));
-    m_screen_manager->RequestPushScreen("MainMenu");
-    m_screen_manager->ApplyPendingChanges();
+    if constexpr (!Measure)
+    {
+        System::UI::AppContext appContext{ .Application = this, .UIRenderer = _uiRenderer.get(), .GameArgs = &GameArgs, .BlackHoleArgs = &BlackHoleArgs, .GameTime = &GameTime, .TimeRate = &TimeRate, .RealityTime = &RealityTime, .ScrollSettings = &_ScrollSettings, .RKKVID = RKKVID, .stage0ID = stage0ID, .stage1ID = stage1ID, .stage2ID = stage2ID, .stage3ID = stage3ID, .stage4ID = stage4ID };
+        m_screen_manager = std::make_unique<System::UI::ScreenManager>();
+        m_screen_manager->RegisterScreen("Game", std::make_shared<System::UI::GameScreen>(appContext));
+        m_screen_manager->RegisterScreen("MainMenu", std::make_shared<System::UI::MainMenuScreen>(appContext));
+        m_screen_manager->RequestPushScreen("MainMenu");
+        m_screen_manager->ApplyPendingChanges();
+    }
 
     glm::vec4 LastBlackHoleRelativePos(0.0f, 0.0f, 0.0f, 1.0f);
     glm::mat4x4 lastdir(0.0f);
@@ -1878,12 +1907,22 @@ std::uint64_t FApplication::ExecuteMainRender(std::uint64_t maxFrames, bool smok
     vk::Extent2D smokeOriginalFramebuffer{};
     vk::Extent2D smokeRebuiltExtent{};
     LastFrameTime = PreviousTime = glfwGetTime();
-    while (!glfwWindowShouldClose(_Window) && (maxFrames == 0 || presentedFrames < maxFrames))
+    if constexpr (Measure)
+        Measurement->Begin();
+    while (!glfwWindowShouldClose(_Window) &&
+           (Measure ? !Measurement->IsComplete() : (maxFrames == 0 || presentedFrames < maxFrames)))
     {
         glfwPollEvents();
-        if (!WaitForDrawableFramebuffer())
+        if (!WaitForDrawableFramebuffer(!Measure))
         {
-            break;
+            if constexpr (!Measure)
+                break;
+            if (glfwWindowShouldClose(_Window))
+                break;
+            Measurement->Interrupt();
+            Measurement->CheckSizeTimeout();
+            glfwWaitEventsTimeout(0.1);
+            continue;
         }
         CheckFramebufferPixelLimit();
         // These offscreen images are shared by all frame slots. Serialize their
@@ -1892,6 +1931,11 @@ std::uint64_t FApplication::ExecuteMainRender(std::uint64_t maxFrames, bool smok
             CheckVulkanResult(PreviousFrameFence->Wait(), "Waiting for shared offscreen images");
         if (_bFramebufferResized)
         {
+            if constexpr (Measure)
+            {
+                Measurement->Interrupt();
+                Measurement->CheckSizeTimeout();
+            }
             RebuildSwapchain();
             if (smokeResizeRequested && _FramebufferSize != smokeOriginalFramebuffer &&
                 _WindowSize != smokeOriginalExtent)
@@ -1901,12 +1945,14 @@ std::uint64_t FApplication::ExecuteMainRender(std::uint64_t maxFrames, bool smok
             }
         }
 
+        if constexpr (Measure)
+            Measurement->BeforeFrame(_WindowSize);
         CheckVulkanResult(InFlightFences[CurrentFrame].Wait(), "Waiting for frame fence");
         // 开始 UI 帧
 
 
 // ==== 将这段代码直接放在 glfwPollEvents(); 的下一行 ====
-        if (g_bRequestScreenshot)
+        if (!Measure && g_bRequestScreenshot)
         {
             g_bRequestScreenshot = false;
             std::cout << "[Screenshot] Starting Automated 4K High-Quality Batch Capture..." << std::endl;
@@ -2328,34 +2374,37 @@ std::uint64_t FApplication::ExecuteMainRender(std::uint64_t maxFrames, bool smok
 
 
 
-        _uiRenderer->BeginFrame();
-
-        auto& ui_ctx = Npgs::System::UI::UIContext::Get();
-        ui_ctx.m_display_size = ImGui::GetIO().DisplaySize;
-
-        // =========================================================================
-        // [修改] 游戏主循环中的 UI 处理
-        // =========================================================================
-        ui_ctx.SetInputBlocked(_bIsDraggingInWorld || _bIsDraggingRightInWorld || g_bHideUIAndMouse);
-        m_screen_manager->Update(_DeltaTime);
-        m_screen_manager->ApplyPendingChanges();
-
-        // 只有在未隐藏 UI 的情况下才执行绘制
-        if (!g_bHideUIAndMouse)
+        if constexpr (!Measure)
         {
-            m_screen_manager->Draw();
-            // Render other standard ImGui windows
-            RenderDebugUI();
+            _uiRenderer->BeginFrame();
+            auto& ui_ctx = Npgs::System::UI::UIContext::Get();
+            ui_ctx.m_display_size = ImGui::GetIO().DisplaySize;
+            ui_ctx.SetInputBlocked(_bIsDraggingInWorld || _bIsDraggingRightInWorld || g_bHideUIAndMouse);
+            m_screen_manager->Update(_DeltaTime);
+            m_screen_manager->ApplyPendingChanges();
+            if (!g_bHideUIAndMouse)
+            {
+                m_screen_manager->Draw();
+                RenderDebugUI();
+            }
+            _uiRenderer->EndFrame();
         }
-        // =========================================================================
-
-        _uiRenderer->EndFrame();
         // Uniform update
         // --------------
-        _FreeCamera->SetFov(cfov);
-
-
+        if constexpr (Measure)
         {
+            const auto& Scene = Measurement->GetScene();
+            auto Args = Scene.Game;
+            Args.Resolution = glm::vec2(_WindowSize.width, _WindowSize.height);
+            ShaderResourceManager->UpdateEntrieBuffer(CurrentFrame, "GameArgs", Args);
+            Args.Resolution = glm::vec2(std::max(1u, _WindowSize.width / 2),
+                                        std::max(1u, _WindowSize.height / 2));
+            ShaderResourceManager->UpdateEntrieBuffer(CurrentFrame, "GameArgsPrepass", Args);
+            ShaderResourceManager->UpdateEntrieBuffer(CurrentFrame, "BlackHoleArgs", Scene.BlackHole);
+        }
+        else
+        {
+            _FreeCamera->SetFov(cfov);
             float Rs = 2.0 * abs(BlackHoleArgs.BlackHoleMassSol) * kGravityConstant / pow(kSpeedOfLight, 2) * kSolarMass / kLightYearToMeter;
             if (FrameCount <= 10)
             {
@@ -2378,63 +2427,9 @@ std::uint64_t FApplication::ExecuteMainRender(std::uint64_t maxFrames, bool smok
                 BlackHoleArgs.BlackHoleRelativeDiskTangen = (glm::mat4_cast(_FreeCamera->GetOrientation()) * glm::vec4(1.0f, 0.0f, 0.0f, 0.0f));
                 BlackHoleArgs.CameraVelocity = glm::vec4(0.0f, 0.0f, 0.0f, 0.0f);
 
-                BlackHoleArgs.DEBUG = 0;
-                //BlackHoleArgs.Prepass = 1;
-                BlackHoleArgs.Prepass = 1;
-                BlackHoleArgs.Whitehole = 0;
-                //BlackHoleArgs.Whitehole = 1;
-                BlackHoleArgs.InWhichUniverse = 0;
-                BlackHoleArgs.Grid = 0;
-                BlackHoleArgs.EnableHeatHaze = 0;
-                BlackHoleArgs.EnableShadowCulling = 0;
-                BlackHoleArgs.ObserverMode = 0;
-                BlackHoleArgs.Polarization = 0;
-                BlackHoleArgs.UseImageDisk = 0;
-
-                BlackHoleArgs.Quality = 1.0;
-                BlackHoleArgs.UniverseSign = 1.0;
-                //BlackHoleArgs.UniverseSign = -1.0;
+                SetBlackHoleDefaults(BlackHoleArgs);
                 BlackHoleArgs.BlackHoleTime = GameTime * kSpeedOfLight / Rs / kLightYearToMeter;
-                BlackHoleArgs.BlackHoleMassSol = 1.49e7f;
-                BlackHoleArgs.Spin = 0.998f;
                 BlackHoleArgs.Q2 =(pow(g_Q,2.0)+ pow(g_P, 2.0));
-                BlackHoleArgs.Mu = 1.0f;
-                BlackHoleArgs.AccretionRate = (1e-12);
-                BlackHoleArgs.BackShiftMax = 1.5f;
-
-                BlackHoleArgs.DensestarsurfaceR = 0.0;
-                BlackHoleArgs.DensestarBlackbodyIntensityExponent = 4.0;
-                BlackHoleArgs.DensestarRedShiftColorExponent = 1.0;
-                BlackHoleArgs.DensestarRedShiftIntensityExponent = 4.0;
-                BlackHoleArgs.DensestarBrightmut = 1.0;
-
-
-                BlackHoleArgs.InterRadiusRs = 200.0;
-                BlackHoleArgs.OuterRadiusRs = 25.0;
-                BlackHoleArgs.ThinRs = 0.75;
-                BlackHoleArgs.Hopper = 0.4;
-                BlackHoleArgs.Brightmut = 1.0;
-                BlackHoleArgs.Darkmut = 0.5;
-                BlackHoleArgs.Reddening = 0.3;
-                BlackHoleArgs.Saturation = 0.0;
-                //BlackHoleArgs.Darkmut = 0.0;
-                //BlackHoleArgs.Reddening = 0.0;
-                BlackHoleArgs.BlackbodyIntensityExponent = 1.0;
-                //BlackHoleArgs.BlackbodyIntensityExponent = 4.0;
-                BlackHoleArgs.RedShiftColorExponent = 1.0;
-                BlackHoleArgs.RedShiftIntensityExponent = 4.0;
-                BlackHoleArgs.ImageRotationSpeed = 0.00765619656 * (3.06 / 3.0);
-                BlackHoleArgs.PolarizationAngle = 0.0;
-                BlackHoleArgs.HeatHaze = 0.0;
-                BlackHoleArgs.BackgroundBrightmut = 1.0;
-                //BlackHoleArgs.BackgroundBrightmut = 0.0;
-                BlackHoleArgs.PhotonRingBoost = 0.0;
-                BlackHoleArgs.PhotonRingColorTempBoost = 0.0;
-                BlackHoleArgs.BoostRot = 0.0;
-                BlackHoleArgs.JetRedShiftIntensityExponent = 4.0;
-                BlackHoleArgs.JetBrightmut = 1.0;
-                BlackHoleArgs.JetSaturation = 0.0;
-                BlackHoleArgs.JetShiftMax = 3.0;
 
 
 
@@ -2697,7 +2692,9 @@ std::uint64_t FApplication::ExecuteMainRender(std::uint64_t maxFrames, bool smok
             // =====================================================================
 
             ShaderResourceManager->UpdateEntrieBuffer(CurrentFrame, "BlackHoleArgs", BlackHoleArgs);
+        }
 
+        {
             const vk::Result acquireResult = _VulkanContext->SwapImage(*Semaphores_ImageAvailable[CurrentFrame]);
             if (acquireResult == vk::Result::eErrorOutOfDateKHR)
             {
@@ -3291,7 +3288,8 @@ std::uint64_t FApplication::ExecuteMainRender(std::uint64_t maxFrames, bool smok
                     .setColorAttachments(uiAttachmentInfo);
 
                 CurrentBuffer->beginRendering(uiRenderingInfo);
-                _uiRenderer->Render(*CurrentBuffer);
+                if constexpr (!Measure)
+                    _uiRenderer->Render(*CurrentBuffer);
                 CurrentBuffer->endRendering();
             }
 
@@ -3331,6 +3329,13 @@ std::uint64_t FApplication::ExecuteMainRender(std::uint64_t maxFrames, bool smok
             if (presentResult == vk::Result::eSuccess)
             {
                 ++presentedFrames;
+                if constexpr (Measure)
+                {
+                    if (_bFramebufferResized)
+                        Measurement->Interrupt();
+                    else
+                        Measurement->Presented(submittedExtent);
+                }
                 if (smokeResizeRequested && smokeResizeRebuilt && !smokeResizePresented &&
                     submittedExtent == smokeRebuiltExtent &&
                     submittedExtent == _VulkanContext->GetSwapchainCreateInfo().imageExtent)
@@ -3364,10 +3369,13 @@ std::uint64_t FApplication::ExecuteMainRender(std::uint64_t maxFrames, bool smok
         }
         CurrentFrame = (CurrentFrame + 1) % Config::Graphics::kMaxFrameInFlight;
 
-        ProcessInput();
-        update();
+        if constexpr (!Measure)
+        {
+            ProcessInput();
+            update();
+        }
         // ================= [新增] 处理图片吸积盘的描述符更新 =================
-        if (g_DiskStateChanged && g_GlobalSampler)
+        if (!Measure && g_DiskStateChanged && g_GlobalSampler)
         {
             // These writes update every frame's descriptor sets, including the
             // frame just submitted. They are not update-after-bind descriptors.
@@ -3462,7 +3470,7 @@ void FApplication::Terminate()
 }
 
 
-bool FApplication::InitializeWindow()
+bool FApplication::InitializeWindow(bool measurementWindow)
 {
 #if GLFW_VERSION_MAJOR < 3 || (GLFW_VERSION_MAJOR == 3 && GLFW_VERSION_MINOR < 4)
 #error "NPGS requires GLFW 3.4 or newer with Wayland support."
@@ -3490,6 +3498,8 @@ bool FApplication::InitializeWindow()
     if (!glfwVulkanSupported())
         throw std::runtime_error("GLFW reports no Vulkan loader or Wayland Vulkan surface support.");
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+    if (measurementWindow)
+        glfwWindowHint(GLFW_SCALE_FRAMEBUFFER, GLFW_FALSE);
     glfwWindowHintString(GLFW_WAYLAND_APP_ID, "npgs");
     GLFWmonitor* PrimaryMonitor = nullptr;
 
@@ -3515,10 +3525,33 @@ bool FApplication::InitializeWindow()
         return false;
     }
 
-    InitializeInputCallbacks();
+    if (measurementWindow)
+    {
+        glfwSetWindowUserPointer(_Window, this);
+        glfwSetFramebufferSizeCallback(_Window, &FApplication::FramebufferSizeCallback);
+    }
+    else
+    {
+        InitializeInputCallbacks();
+    }
+    const auto WaitForInitialFramebuffer = [&]()
+    {
+        if (!measurementWindow)
+            return WaitForDrawableFramebuffer();
+        const auto Deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (!WaitForDrawableFramebuffer(false))
+        {
+            if (glfwWindowShouldClose(_Window))
+                return false;
+            if (std::chrono::steady_clock::now() >= Deadline)
+                throw std::runtime_error("timed out waiting for the first drawable framebuffer");
+            glfwWaitEventsTimeout(0.1);
+        }
+        return true;
+    };
     if (_SmokeMaxPixels != 0)
     {
-        if (!WaitForDrawableFramebuffer())
+        if (!WaitForInitialFramebuffer())
             throw std::runtime_error("Window closed before a drawable framebuffer became available.");
         CheckFramebufferPixelLimit();
     }
@@ -3563,7 +3596,7 @@ bool FApplication::InitializeWindow()
     _VulkanContext->SetSurface(Surface);
 
     CheckVulkanResult(_VulkanContext->CreateDevice(0), "Creating Vulkan device");
-    if (!WaitForDrawableFramebuffer())
+    if (!WaitForInitialFramebuffer())
         throw std::runtime_error("Window closed before a drawable framebuffer became available.");
     CheckFramebufferPixelLimit();
     CheckVulkanResult(_VulkanContext->CreateSwapchain(_FramebufferSize, _bEnableVSync), "Creating swapchain");
@@ -3623,7 +3656,7 @@ void FApplication::SetCursorMode(bool disabled)
     }
 }
 
-bool FApplication::WaitForDrawableFramebuffer()
+bool FApplication::WaitForDrawableFramebuffer(bool wait)
 {
     while (!glfwWindowShouldClose(_Window))
     {
@@ -3638,6 +3671,8 @@ bool FApplication::WaitForDrawableFramebuffer()
         }
         if (width > 0 && height > 0 && !glfwGetWindowAttrib(_Window, GLFW_ICONIFIED))
             return true;
+        if (!wait)
+            return false;
         // Closing a minimized window must also terminate this wait.
         glfwWaitEvents();
         LastFrameTime = glfwGetTime();
@@ -4227,9 +4262,13 @@ void FApplication::HandleChar(unsigned int codepoint)
 
 void FApplication::HandleFramebufferSize(int Width, int Height)
 {
-    _FramebufferSize = vk::Extent2D{static_cast<std::uint32_t>(std::max(Width, 0)),
-                                    static_cast<std::uint32_t>(std::max(Height, 0))};
-    _bFramebufferResized = true;
+    const vk::Extent2D Size{static_cast<std::uint32_t>(std::max(Width, 0)),
+                           static_cast<std::uint32_t>(std::max(Height, 0))};
+    if (_FramebufferSize != Size)
+    {
+        _FramebufferSize = Size;
+        _bFramebufferResized = true;
+    }
 }
 // Application.cpp
 

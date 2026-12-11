@@ -12,7 +12,7 @@ class ScreenManager;
 class IScreen
 {
 public:
-    IScreen(AppContext& context) : m_context(context) {}
+    IScreen(const AppContext& context) : m_context(context) {}
     virtual ~IScreen() = default;
 
     virtual void OnEnter() = 0;
@@ -27,7 +27,8 @@ public:
 
 protected:
     ScreenManager* m_screen_manager = nullptr;
-    AppContext& m_context;
+    // The descriptor is copied; the application still owns the objects and textures it refers to.
+    const AppContext m_context;
     std::shared_ptr<UIRoot> m_ui_root;
     bool m_blocks_update = true;
 };

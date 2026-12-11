@@ -12,7 +12,7 @@ _NPGS_BEGIN
 _SYSTEM_BEGIN
 _UI_BEGIN
 
-GameScreen::GameScreen(AppContext& context)
+GameScreen::GameScreen(const AppContext& context)
     : IScreen(context),
     m_beam_energy("1.919 E+30"),
     m_rkkv_mass("5.14 E+13"),

@@ -1,0 +1,33 @@
+{
+  "camera": {
+    "position_rs": [0, 0, 32],
+    "forward": [0, 0, -1],
+    "up": [0, 1, 0],
+    "fov_deg": 60
+  },
+  "black_hole": {
+    "mass_sol": 14900000, "spin": 0, "charge_squared": 0, "white_hole": false,
+    "mu": 1, "time_rs": 0, "universe_sign": 1,
+    "dense_star_radius_rs": 0, "dense_star_brightness": 1,
+    "dense_star_blackbody_intensity_exponent": 4,
+    "dense_star_redshift_color_exponent": 1, "dense_star_redshift_intensity_exponent": 4
+  },
+  "disk": {
+    "texture": null,
+    "inner_radius_rs": 3, "outer_radius_rs": 25,
+    "thickness_rs": 0.75, "hopper": 0.4, "accretion_rate": 0.03,
+    "brightness": 1, "darkness": 0.5, "reddening": 0.3, "saturation": 0,
+    "shift_max": 16, "blackbody_intensity_exponent": 1,
+    "redshift_color_exponent": 1, "redshift_intensity_exponent": 4,
+    "image_rotation_speed": 0.0078093204912,
+    "jet_redshift_intensity_exponent": 4, "jet_brightness": 0,
+    "jet_saturation": 0, "jet_shift_max": 3
+  },
+  "render": {
+    "quality": 1, "blend_weight": 1, "prepass": true,
+    "grid": false, "enable_heat_haze": false, "heat_haze": 0,
+    "enable_shadow_culling": false, "polarization": false, "polarization_angle": 0,
+    "background_brightness": 1, "background_shift_max": 1.5,
+    "photon_ring_boost": 0, "photon_ring_color_temp_boost": 0, "boost_rotation": 0
+  }
+}
