@@ -137,37 +137,38 @@ void main()
         CurrentDir   = RawVec / (CurrentShift + 1e-9);
     }
 
-    // -------------------------------------------------------------------------
-    // 背景采样
-    // -------------------------------------------------------------------------
+    bool HasBackground = FinalColor.a < 0.99 &&
+        ((CurrentStatus > 0.5 && CurrentStatus < 2.5) || CurrentStatus > 3.5);
+    // Derivatives must be evaluated before fragments diverge at a background boundary.
+    vec3 DirDx = dFdxFine(CurrentDir);
+    vec3 DirDy = dFdyFine(CurrentDir);
+    // The rounded status identifies the sky and universe, ignoring the fractional energy flag.
+    // Fragments that do not sample the background use 0, including opaque fragments.
+    float SkyStatus = HasBackground ? round(CurrentStatus) : 0.0;
+    bool SameSkyX = dFdxFine(SkyStatus) == 0.0;
+    bool SameSkyY = dFdyFine(SkyStatus) == 0.0;
 
-       // -------------------------------------------------------------------------
-    // 背景采样
-    // -------------------------------------------------------------------------
-
-    if (FinalColor.a < 0.99 && ((CurrentStatus > 0.5 && CurrentStatus < 2.5) || CurrentStatus > 3.5)) 
+    float ScreenSolidAngle = 0.0;
+    float Magnification = 0.0;
+    // Only debug mode 6 uses the magnification; the uniform branch keeps derivatives valid.
+    if (iDEBUG == 6)
     {
-        // =========================================================
-        // [新增] 屏幕空间偏导数计算立体角与放大率
-        // =========================================================
-        // 1. 透镜后光线在天空球上张开的立体角 (Lensed Solid Angle)
-        vec3 dDdx = dFdx(CurrentDir);
-        vec3 dDdy = dFdy(CurrentDir);
-        float LensedSolidAngle = length(cross(dDdx, dDdy));
-
-        // 2. 透镜前相机初始发出的光线张开的基准立体角 (Screen Solid Angle)
         float Fov = tan(iFovRadians / 2.0);
         vec3 ViewDirLocal = FragUvToDir(Uv, Fov, iResolution.xy);
-        vec3 dVdx = dFdx(ViewDirLocal);
-        vec3 dVdy = dFdy(ViewDirLocal);
-        float ScreenSolidAngle = length(cross(dVdx, dVdy));
+        vec3 ViewDx = dFdxFine(ViewDirLocal);
+        vec3 ViewDy = dFdyFine(ViewDirLocal);
+        float LensedSolidAngle = length(cross(DirDx, DirDy));
+        ScreenSolidAngle = length(cross(ViewDx, ViewDy));
+        Magnification = ScreenSolidAngle / max(LensedSolidAngle, 1e-12);
+    }
 
-        // 3. 计算物理面积放大率 M = 原始立体角 / 变形后的立体角
-        float Magnification = ScreenSolidAngle / max(LensedSolidAngle, 1e-12);
-        // =========================================================
-
-        // 将放大率和屏幕立体角传入背景采样器
-        vec3 Bg = SampleBackground(CurrentDir, CurrentShift, CurrentStatus, Magnification, ScreenSolidAngle);
+    if (HasBackground)
+    {
+        // A direction jump across different skies (or the shadow) is not a texture footprint.
+        vec3 SkyDx = SameSkyX ? DirDx : vec3(0.0);
+        vec3 SkyDy = SameSkyY ? DirDy : vec3(0.0);
+        vec3 Bg = SampleBackground(CurrentDir, SkyDx, SkyDy, CurrentShift, CurrentStatus,
+                                   Magnification, ScreenSolidAngle);
         
         float rawStatus = CurrentStatus;            
         CurrentStatus   = round(rawStatus);         

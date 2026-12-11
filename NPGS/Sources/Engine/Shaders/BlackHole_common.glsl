@@ -283,7 +283,8 @@ vec3 ShiftSkyColor(vec3 LinearRgb, float Shift)
 }
 
 //                                                                    立体角比            入射立体角
-vec3 SampleBackground(vec3 Dir, float Shift, float Status, float Magnification, float ScreenSolidAngle)
+vec3 SampleBackground(vec3 Dir, vec3 DirDx, vec3 DirDy, float Shift, float Status,
+                      float Magnification, float ScreenSolidAngle)
 {
     vec4 Backcolor;
 
@@ -300,15 +301,15 @@ vec3 SampleBackground(vec3 Dir, float Shift, float Status, float Magnification, 
 
     if (isNegativeMass != isAntiverse) 
     {
-        if      (int(iInWhichUniverse+3+useContground)%3==0) Backcolor = textureLod(iAntiground0, Dir, min(1.0, textureQueryLod(iAntiground0, Dir).x));
-        else if (int(iInWhichUniverse+3+useContground)%3==1) Backcolor = textureLod(iAntiground1, Dir, min(1.0, textureQueryLod(iAntiground1, Dir).x));
-        else if (int(iInWhichUniverse+3+useContground)%3==2) Backcolor = textureLod(iAntiground2, Dir, min(1.0, textureQueryLod(iAntiground2, Dir).x));
+        if      (int(iInWhichUniverse+3+useContground)%3==0) Backcolor = textureGrad(iAntiground0, Dir, DirDx, DirDy);
+        else if (int(iInWhichUniverse+3+useContground)%3==1) Backcolor = textureGrad(iAntiground1, Dir, DirDx, DirDy);
+        else if (int(iInWhichUniverse+3+useContground)%3==2) Backcolor = textureGrad(iAntiground2, Dir, DirDx, DirDy);
     } 
     else 
     {
-        if      (int(iInWhichUniverse+3+useContground)%3==0) Backcolor = textureLod(iBackground0, Dir, min(1.0, textureQueryLod(iBackground0, Dir).x));
-        else if (int(iInWhichUniverse+3+useContground)%3==1) Backcolor = textureLod(iBackground1, Dir, min(1.0, textureQueryLod(iBackground1, Dir).x));
-        else if (int(iInWhichUniverse+3+useContground)%3==2) Backcolor = textureLod(iBackground2, Dir, min(1.0, textureQueryLod(iBackground2, Dir).x));
+        if      (int(iInWhichUniverse+3+useContground)%3==0) Backcolor = textureGrad(iBackground0, Dir, DirDx, DirDy);
+        else if (int(iInWhichUniverse+3+useContground)%3==1) Backcolor = textureGrad(iBackground1, Dir, DirDx, DirDy);
+        else if (int(iInWhichUniverse+3+useContground)%3==2) Backcolor = textureGrad(iBackground2, Dir, DirDx, DirDy);
     }
 
     // 立体角放大对点光源的增亮

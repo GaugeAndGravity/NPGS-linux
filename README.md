@@ -15,6 +15,7 @@
 
 - 修正天空盒的红蓝移颜色：用基于 CIE 1931 黑体色温的 3D 查找表，避免恒星在频移后出现不自然的绿紫色带。
 - 支持 HDR 天空盒：将 RGB16 PNG 的 PQ 编码解码为 `0–10000` 的场景线性 RGB，保留亮星的强度差异。
+- 天空盒根据引力透镜变形后的采样范围选择 mipmap 级别，减少爱因斯坦环内的星空闪烁。
 - 相比上游，体积合成、时域抗锯齿和 Bloom 在线性 HDR 空间计算，扩大了渲染管线的光照动态范围；最终经色调映射输出 SDR sRGB。
 
 本 fork 的默认天空盒使用 [2MASS](https://irsa.ipac.caltech.edu/Missions/2mass.html) 巡天观测数据，通过 [GR-raytracing](https://gitea.phy-yingjie.wang/wyj/GR-raytracing) 制作，呈现更接近真实观测的星空。
