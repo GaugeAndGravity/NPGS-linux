@@ -3998,7 +3998,8 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
     // 物理常数与黑洞参数
     // -------------------------------------------------------------------------
     // 吸积盘相关参量
-    float iSpinclamp = clamp(iSpin, -0.99, 0.99);
+    // Continue the Kerr ISCO temperature model at its extremal value for naked rings.
+    float iSpinclamp = clamp(iSpin, -1.0, 1.0);
     float a2 = iSpinclamp * iSpinclamp;
     float abs_a = abs(iSpinclamp);
     float common_term = pow(1.0 - a2, 1.0/3.0);
