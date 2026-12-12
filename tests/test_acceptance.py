@@ -56,28 +56,47 @@ def bad(option):
     print("NPGS: invalid arguments: " + option, file=sys.stderr)
     sys.exit(2)
 
+max_frames = 2**64 - 1
+measurement_options = ("--warmup-frames", "--frames-per-sample", "--samples")
+file_options = ("--measure", "--output")
+integer_options = ("--frames", "--width", "--height", *measurement_options)
 values = {}
 flags = set()
 index = 0
 while index < len(args):
     option = args[index]
-    if option in ("--frames", "--width", "--height"):
+    if option in integer_options:
         index += 1
         if index == len(args):
-            bad(option)
+            bad(option + " requires a value")
         value = args[index]
         if not re.fullmatch(r"[0-9]+", value):
-            bad(option)
+            bad(option + " requires an integer")
         number = int(value)
-        limit = 2**64 - 1 if option == "--frames" else 2**31 - 1
-        if not 0 < number <= limit:
-            bad(option)
+        minimum = 0 if option == "--warmup-frames" else 1
+        limit = 2**31 - 1 if option in ("--width", "--height") else max_frames
+        if not minimum <= number <= limit:
+            bad(option + " requires an integer in range")
         values[option] = number
+    elif option in file_options:
+        index += 1
+        if index == len(args) or not args[index] or args[index].startswith("--"):
+            bad(option + " requires a filename")
+        if option in values:
+            bad(option + " may only be specified once")
+        values[option] = args[index]
     elif option in ("--help", "-h", "--validation", "--fullscreen", "--smoke-resize"):
         flags.add(option)
     else:
         bad(option)
     index += 1
+if ("--measure" in values) != ("--output" in values):
+    bad("--measure and --output must be used together")
+if "--measure" not in values and any(option in values for option in measurement_options):
+    bad("--warmup-frames, --frames-per-sample, and --samples require --measure")
+if "--measure" in values and (
+        "--frames" in values or flags.intersection(("--smoke-resize", "--fullscreen"))):
+    bad("--measure cannot be used with --frames, --smoke-resize, or --fullscreen")
 if "--smoke-resize" in flags and values.get("--frames", 0) < 4:
     bad("--smoke-resize")
 if "--frames" in values and "--fullscreen" in flags:
@@ -86,9 +105,17 @@ assert "DISPLAY" not in os.environ and "WAYLAND_SOCKET" not in os.environ
 assert str(Path.cwd()).startswith(os.environ["FIXTURE_LOG_ROOT"] + "/")
 if flags.intersection(("--help", "-h")):
     assert "WAYLAND_DISPLAY" not in os.environ and "XDG_RUNTIME_DIR" not in os.environ
-    print("Usage: fixture --help --frames --width --height --smoke-resize "
-          "--validation --fullscreen")
+    print("Usage: fixture --help --smoke-resize --validation --fullscreen "
+          + " ".join((*integer_options, *file_options)))
     sys.exit(0)
+if "--measure" in values:
+    samples = values.get("--samples", 250)
+    if samples > sys.maxsize // 8:  # Frame times are stored as doubles.
+        bad("measurement sample count is out of range")
+    warmup = values.get("--warmup-frames", 60)
+    frames_per_sample = values.get("--frames-per-sample", 1)
+    if warmup + samples * frames_per_sample > max_frames:
+        bad("measurement frame count overflows")
 mode = os.environ.get("FIXTURE_MODE", "")
 if mode == "timeout":
     time.sleep(60)
@@ -165,7 +192,7 @@ class AcceptanceTests(unittest.TestCase):
         self.env["NPGS_ASSET_DIR"] = str(self.root)
         result = self.invoke("check_cli.py", self.exe)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("PASS: CLI only (33 cases), no asset/display prerequisites",
+        self.assertIn("PASS: CLI only (52 cases), no asset/display prerequisites",
                       result.stdout)
 
     def test_cli_rejects_resource_initialization_before_main(self):
