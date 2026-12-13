@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <optional>
 #include <pwd.h>
 #include <stdexcept>
 #include <unistd.h>
@@ -584,8 +585,10 @@ void GramSchmidt(double Y[20], double a, double Q, double fade, double signR, bo
     }
 }
 // 与 GLSL 严格一致的换系函数
-void TransformKS(double X[4], double P[4], double signR, double M, double a, double Q, bool out_to_in)
+void TransformKS(double X[4], double P[4], double signR, double a, double Q,
+                 double SignedHorizonHalfGapRs, bool out_to_in)
 {
+    constexpr double M = 0.5;
     double x = X[0], y = X[1], z = X[2], t = X[3];
     double px = P[0], py = P[1], pz = P[2], pt = P[3];
     double a2 = a * a, M2 = M * M, Q2 = Q * Q;
@@ -599,19 +602,18 @@ void TransformKS(double X[4], double P[4], double signR, double M, double a, dou
     double D = r * r * r * r + a2 * y * y;
     double safe_D = std::fmax(D, 1e-12);
     double grad_r[3] = { (r * r * r * x) / safe_D, (r * (r * r + a2) * y) / safe_D, (r * r * r * z) / safe_D };
-    double delta_disc = M2 - a2 - Q2;
     double F_r = 0.0, g_r = 0.0;
     double abs_Delta_safe = std::fmax(std::abs(Delta), EPS);
-    if (delta_disc > EPS)
+    if (SignedHorizonHalfGapRs > 1e-8)
     {
-        double K = std::sqrt(delta_disc);
+        double K = SignedHorizonHalfGapRs;
         double frac = std::abs(r - (M + K)) / std::fmax(std::abs(r - (M - K)), EPS);
         F_r = 2.0 * M * std::log(abs_Delta_safe) + ((2.0 * M2 - Q2) / K) * std::log(std::fmax(frac, EPS));
         g_r = (a / K) * std::log(std::fmax(frac, EPS));
     }
-    else if (delta_disc < -EPS)
+    else if (SignedHorizonHalfGapRs < -1e-8)
     {
-        double K = std::sqrt(-delta_disc);
+        double K = -SignedHorizonHalfGapRs;
         double atan_arg = std::atan((r - M) / K);
         F_r = 2.0 * M * std::log(abs_Delta_safe) + (2.0 * (2.0 * M2 - Q2) / K) * atan_arg;
         g_r = (2.0 * a / K) * atan_arg;
@@ -651,7 +653,8 @@ void ChangeIndex(double V[4], const double g[4][4])
         for (int j = 0; j < 4; ++j) out[i] += g[i][j] * V[j];
     for (int i = 0; i < 4; ++i) V[i] = out[i];
 }
-void CheckAndSwitchCoords(double Y[20], double a, double Q, double fade, double& signR, bool& isOut)
+void CheckAndSwitchCoords(double Y[20], double a, double Q, double SignedHorizonHalfGapRs,
+                          double fade, double& signR, bool& isOut)
 {
     double g_down[4][4], g_up[4][4], dummy_r;
     ComputeMetric(Y, a, Q, fade, signR, isOut, g_down, g_up, dummy_r);
@@ -675,14 +678,14 @@ void CheckAndSwitchCoords(double Y[20], double a, double Q, double fade, double&
 
     // 3. 变换时空坐标 X 本身和四维速度 U 
     // 这一步执行后，Y_test[0..3] 会被正确更新为目标系的新坐标
-    TransformKS(Y_test, Y_test + 4, signR, 0.5, a, Q, isOut);
+    TransformKS(Y_test, Y_test + 4, signR, a, Q, SignedHorizonHalfGapRs, isOut);
 
     // 4. 变换空间标架 E1, E2, E3
     // 必须每次喂入原坐标副本 dummyX，确保 Jacobian 矩阵的计算依赖的是原系坐标
     for (int k = 0; k < 3; ++k)
     {
         double dummyX[4] = { X_orig[0], X_orig[1], X_orig[2], X_orig[3] };
-        TransformKS(dummyX, Y_test + 8 + 4 * k, signR, 0.5, a, Q, isOut);
+        TransformKS(dummyX, Y_test + 8 + 4 * k, signR, a, Q, SignedHorizonHalfGapRs, isOut);
     }
 
     // 5. 计算目标系度规并升指标
@@ -858,10 +861,10 @@ void InitializeGeodesicState(glm::vec3 pos, glm::vec3 vel, double a, double Q)
     }
     GramSchmidt(g_GeoState, a, Q, 1.0, g_UniverseSign, g_isOutgoing);
 }
-void StepRK4(double dtau, double a, double Q)
+void StepRK4(double dtau, double a, double Q, double SignedHorizonHalfGapRs)
 {
     double fade = 1.0;
-    CheckAndSwitchCoords(g_GeoState, a, Q, fade, g_UniverseSign, g_isOutgoing);
+    CheckAndSwitchCoords(g_GeoState, a, Q, SignedHorizonHalfGapRs, fade, g_UniverseSign, g_isOutgoing);
     double k1[20], k2[20], k3[20], k4[20], Y_temp[20];
 
     EvaluateDerivatives(g_GeoState, a, Q, fade, g_UniverseSign, g_isOutgoing, k1);
@@ -909,55 +912,65 @@ namespace Grt = Runtime::Graphics;
 namespace SysSpa = System::Spatial;
 namespace UI = Npgs::System::UI;
 
-double get_orbit_energy(double x, double a, double q2)
+static float GetSignedHorizonHalfGapRs(float Spin, float ChargeSquared)
+{
+    struct FHorizon
+    {
+        float Spin;
+        float ChargeSquared;
+        float SignedHalfGapRs;
+    };
+    static thread_local std::optional<FHorizon> Horizon;
+    if (!Horizon || Horizon->Spin != Spin || Horizon->ChargeSquared != ChargeSquared)
+    {
+        // Classify the same FP32 inputs used for the metric. A negative gap
+        // marks a naked singularity and stores sqrt(-discriminant) in Rs.
+        const float SpinSquared = static_cast<float>(static_cast<double>(Spin) * Spin);
+        const float Discriminant = (1.0f - SpinSquared) - ChargeSquared;
+        const float HalfGapRs = 0.5f * std::sqrt(std::abs(Discriminant));
+        Horizon = FHorizon{Spin, ChargeSquared, std::copysign(HalfGapRs, Discriminant)};
+    }
+    return Horizon->SignedHalfGapRs;
+}
+
+static long double get_orbit_energy(long double x, long double a, long double q2)
 {
     if (x < q2) return 1e100; // 低于理论极限，返回极大罚值防止越界
 
     // sqrt(x - q^2) 是广义相对论测地线方程中提取出的公共项
-    double sq = std::sqrt(std::fmax(0.0, x - q2));
+    long double sq = std::sqrt(x - q2);
 
     // 分母内部的判别式，其最大根对应光子球 (Photon Sphere)
-    double F = x * x - 3.0 * x + 2.0 * q2 + 2.0 * a * sq;
+    // Keep extra precision for cancellation near the extremal horizon.
+    long double F = x * x - 3.0 * x + 2.0 * q2 + 2.0 * a * sq;
 
-    // 如果处在光子球内部或边界，轨道不稳定或不存在，赋予极大的能量值
+    // F 无量纲；拒绝非正或接近零的分母根号项。
     if (F <= 1e-15) return 1e100;
 
     // 分子部分
-    double num = x * x - 2.0 * x + q2 + a * sq;
+    long double num = x * x - 2.0 * x + q2 + a * sq;
 
     // 完整的圆轨道能量公式
     return num / (x * std::sqrt(F));
 }
 
 /**
- * @brief 核心函数：计算 Kerr-Newman 黑洞的最内稳定圆轨道 (ISCO) 半径
+ * @brief 计算已判定有视界的 Kerr-Newman 黑洞的最内稳定圆轨道 (ISCO) 半径
  *
  * @param M 黑洞质量
  * @param a_star 无量纲自旋参数 a/M (绝对值 <= 1, 带符号表示顺/逆行)
- * @param Q_star 无量纲电荷参数 Q/M
+ * @param q2_star 无量纲电荷参数的平方 (Q/M)^2
  * @return double ISCO 半径
  */
-double calculate_KN_ISCO(double M, double a_star, double Q_star)
+static double calculate_KN_ISCO(double M, float a_star, float q2_star)
 {
-    double a = a_star;
-    double q2 = Q_star * Q_star;
+    const double a = a_star;
+    // An FP32 horizon can round to zero even when the promoted inputs are
+    // slightly superextremal. Solve on the extremal surface in that case.
+    const double q2 = std::min(static_cast<double>(q2_star), 1.0 - a * a);
 
-    // 1. 物理有效性检查：必须满足 a^2 + Q^2 <= M^2
-    if (a * a + q2 > 1.0 + 1e-9)
-    {
-        std::cerr << "错误: 参数不构成黑洞 (a^2 + Q^2 > M^2)，为裸奇点。" << std::endl;
-        return -1.0;
-    }
-
-    // 2. 特殊情况拦截：极端 Kerr 顺行轨道
-    // 在极端Kerr下，ISCO 刚好位于视界 (x=1)，此时 E(x) 出现 0/0 奇点。
-    // 在此直接返回已知的解析极限结果。
-    if (abs(a - 1.0) < 1e-7 && q2 < 1e-7)
-    {
-        return M * 1.0;
-    }
-
-    // 3. 黄金分割搜索求极小值点 (ISCO 对应 E(x) 曲线的最低点)
+    // 在无量纲半径 x = r/M 上用黄金分割搜索 E(x) 的最低点。
+    // 左端略高于 x = 1 和根号定义域下界 x = q2。
     double left = std::fmax(1.0, q2) + 1e-5;
     double right = 15.0; // ISCO 理论最大值为 9M (逆行极端Kerr)，设 15 为安全上限
 
@@ -967,10 +980,10 @@ double calculate_KN_ISCO(double M, double a_star, double Q_star)
     double c = left + invphi2 * (right - left);
     double d = left + invphi * (right - left);
 
-    double fc = get_orbit_energy(c, a, q2);
-    double fd = get_orbit_energy(d, a, q2);
+    long double fc = get_orbit_energy(c, a, q2);
+    long double fd = get_orbit_energy(d, a, q2);
 
-    double tol = 1e-11; // 极高精度容差
+    double tol = 1e-11; // 以 x = r/M 计的停止区间宽度
 
     while ((right - left) > tol)
     {
@@ -995,6 +1008,29 @@ double calculate_KN_ISCO(double M, double a_star, double Q_star)
     // 返回最低点对应的半径
     double x_isco = 0.5 * (left + right);
     return x_isco * M;
+}
+
+static float GetDiskIscoRadiusRs(float Spin, float ChargeSquared, bool HasHorizon)
+{
+    constexpr double MassRs = 0.5; // Radii are expressed in units of Rs = 2M.
+    double IscoRs;
+    if (ChargeSquared > 0.0f && HasHorizon)
+    {
+        IscoRs = calculate_KN_ISCO(MassRs, Spin, ChargeSquared);
+    }
+    else
+    {
+        // Analytic Kerr ISCO, including the extremal limit. The temperature
+        // model uses the same Kerr fallback for superextremal geometry.
+        const double KerrSpin = std::clamp(static_cast<double>(Spin), -1.0, 1.0);
+        const double SpinSquared = KerrSpin * KerrSpin;
+        const double Z1 = 1.0 + std::cbrt(1.0 - SpinSquared) *
+            (std::cbrt(1.0 + KerrSpin) + std::cbrt(1.0 - KerrSpin));
+        const double Z2 = std::sqrt(3.0 * SpinSquared + Z1 * Z1);
+        const double Root = std::sqrt(std::max(0.0, (3.0 - Z1) * (3.0 + Z1 + 2.0 * Z2)));
+        IscoRs = MassRs * (3.0 + Z2 - std::copysign(Root, KerrSpin));
+    }
+    return static_cast<float>(IscoRs);
 }
 
 FApplication::FApplication(const vk::Extent2D& WindowSize, const std::string& WindowTitle,
@@ -1541,7 +1577,7 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
                     "iCamDataCoordisOutgoing","DEBUG","Prepass","Whitehole","InWhichUniverse","Grid","EnableHeatHaze","EnableShadowCulling", "ObserverMode","Polarization","UseImageDisk",
                     "Quality","UniverseSign",
                      "BlackHoleTime","BlackHoleMassSol", "Spin","Q2", "Mu", "AccretionRate","BackShiftMax","DensestarsurfaceR","DensestarBlackbodyIntensityExponent","DensestarRedShiftColorExponent","DensestarRedShiftIntensityExponent","DensestarBrightmut","InterRadiusRs", "OuterRadiusRs","ThinRs","Hopper", "Brightmut","Darkmut","Reddening","Saturation"
-                     , "BlackbodyIntensityExponent","RedShiftColorExponent","RedShiftIntensityExponent","ImageRotationSpeed","PolarizationAngle","HeatHaze","BackgroundBrightmut","PhotonRingBoost","PhotonRingColorTempBoost","BoostRot","JetRedShiftIntensityExponent","JetBrightmut","JetSaturation","JetShiftMax","BlendWeight","DiskShiftMax"},
+                      , "BlackbodyIntensityExponent","RedShiftColorExponent","RedShiftIntensityExponent","ImageRotationSpeed","PolarizationAngle","HeatHaze","BackgroundBrightmut","PhotonRingBoost","PhotonRingColorTempBoost","BoostRot","JetRedShiftIntensityExponent","JetBrightmut","JetSaturation","JetShiftMax","BlendWeight","DiskShiftMax","SignedHorizonHalfGapRs"},
         .Set = 0,
         .Binding = 1,
         .Usage = vk::DescriptorType::eUniformBuffer
@@ -1551,6 +1587,37 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
     ShaderResourceManager->CreateBuffers<FGameArgs>(GameArgsCreateInfo);
     ShaderResourceManager->CreateBuffers<FGameArgs>(PrepassGameArgsCreateInfo);
     ShaderResourceManager->CreateBuffers<FBlackHoleArgs>(BlackHoleArgsCreateInfo);
+    struct FDiskIsco
+    {
+        float Spin;
+        float ChargeSquared;
+        float RadiusRs;
+    };
+    std::optional<FDiskIsco> DiskIsco;
+    std::optional<float> LastDiskInnerRadiusInputRs;
+    float EffectiveDiskInnerRadiusRs = 0.0f;
+    const auto GetCachedDiskIscoRadiusRs = [&](const FBlackHoleArgs& Args)
+    {
+        if (!DiskIsco || DiskIsco->Spin != Args.Spin || DiskIsco->ChargeSquared != Args.Q2)
+        {
+            const bool HasHorizon = GetSignedHorizonHalfGapRs(Args.Spin, Args.Q2) >= 0.0f;
+            DiskIsco = FDiskIsco{Args.Spin, Args.Q2, GetDiskIscoRadiusRs(Args.Spin, Args.Q2, HasHorizon)};
+            LastDiskInnerRadiusInputRs.reset();
+        }
+        return DiskIsco->RadiusRs;
+    };
+    const auto UploadBlackHoleArgs = [&](std::uint32_t Frame, FBlackHoleArgs Args)
+    {
+        Args.SignedHorizonHalfGapRs = GetSignedHorizonHalfGapRs(Args.Spin, Args.Q2);
+        const float IscoRadiusRs = GetCachedDiskIscoRadiusRs(Args);
+        if (LastDiskInnerRadiusInputRs != Args.InterRadiusRs)
+        {
+            LastDiskInnerRadiusInputRs = Args.InterRadiusRs;
+            EffectiveDiskInnerRadiusRs = std::max(Args.InterRadiusRs, IscoRadiusRs);
+        }
+        Args.InterRadiusRs = EffectiveDiskInnerRadiusRs;
+        ShaderResourceManager->UpdateEntrieBuffer(Frame, "BlackHoleArgs", Args);
+    };
 
     // Create graphics pipeline
     // ------------------------
@@ -2059,25 +2126,15 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
 
                 // ================= 动态计算最内稳定轨道 (ISCO) 和视界 =================
                 {
-                    double a_star = task.a;
-                    double q_star = task.Q;
-                    double q2_star = q_star * q_star;
+                     const float HorizonHalfGapRs = GetSignedHorizonHalfGapRs(BlackHoleArgs.Spin, BlackHoleArgs.Q2);
+                     const bool HasHorizon = HorizonHalfGapRs >= 0.0f;
+                     const float isco_Rs = GetCachedDiskIscoRadiusRs(BlackHoleArgs);
+                     const float outer_horizon_Rs = HasHorizon ? 0.5f + HorizonHalfGapRs : 0.0f;
 
-                    // 计算 ISCO 半径 (单位: Rs)
-                    double isco_Rs = calculate_KN_ISCO(0.5, a_star, q_star);
+                     // Batch screenshots keep a 0.1 Rs margin outside the horizon.
+                     BlackHoleArgs.InterRadiusRs = std::max(isco_Rs, outer_horizon_Rs + 0.1f);
 
-                    // 计算外视界半径 (单位: Rs)
-                    double horizon_discriminant = 1.0 - a_star * a_star - q2_star;
-                    double outer_horizon_Rs = 0.0;
-                    if (horizon_discriminant >= 0.0)
-                    {
-                        outer_horizon_Rs = 0.5 * (1.0 + sqrt(horizon_discriminant));
-                    }
-
-                    // 设置吸积盘内边界为 ISCO 和 (视界+0.1) 中的较大值
-                    BlackHoleArgs.InterRadiusRs = std::fmax((float)isco_Rs, (float)outer_horizon_Rs + 0.1f);
-
-                    std::cout << "  [Param Update] a*=" << a_star << ", Q*=" << q_star
+                    std::cout << "  [Param Update] a*=" << task.a << ", Q*=" << task.Q
                         << " -> ISCO=" << isco_Rs << " Rs, Horizon+ =" << outer_horizon_Rs << " Rs"
                         << " -> InterRadiusRs set to " << BlackHoleArgs.InterRadiusRs << std::endl;
                 }
@@ -2120,7 +2177,7 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
                     FGameArgs PrepassArgs = GameArgs;
                     PrepassArgs.Resolution = GameArgs.Resolution * 0.5f;
                     ShaderResourceManager->UpdateEntrieBuffer(CurrentFrame, "GameArgsPrepass", PrepassArgs);
-                    ShaderResourceManager->UpdateEntrieBuffer(CurrentFrame, "BlackHoleArgs", BlackHoleArgs);
+                    UploadBlackHoleArgs(CurrentFrame, BlackHoleArgs);
 
                     // 录制独立的截图 CommandBuffer
                     auto& Cmd = _VulkanContext->GetTransferCommandBuffer();
@@ -2358,7 +2415,7 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
             FGameArgs PrepassArgsRestored = GameArgs;
             PrepassArgsRestored.Resolution = GameArgs.Resolution * 0.5f;
             ShaderResourceManager->UpdateEntrieBuffer(CurrentFrame, "GameArgsPrepass", PrepassArgsRestored);
-            ShaderResourceManager->UpdateEntrieBuffer(CurrentFrame, "BlackHoleArgs", BlackHoleArgs);
+            UploadBlackHoleArgs(CurrentFrame, BlackHoleArgs);
 
             // 回复正常尺寸的 Attachments 和 Descriptors
             CreateFramebuffers();
@@ -2383,10 +2440,14 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
             m_screen_manager->Update(_DeltaTime);
             m_screen_manager->ApplyPendingChanges();
             if (!g_bHideUIAndMouse)
-            {
                 m_screen_manager->Draw();
+
+            if (FrameCount <= 10)
+                SetBlackHoleDefaults(BlackHoleArgs);
+            // Use the same charge snapshot for the topology map and the frame's metric.
+            BlackHoleArgs.Q2 = static_cast<float>(g_Q * g_Q + g_P * g_P);
+            if (!g_bHideUIAndMouse)
                 RenderDebugUI();
-            }
             _uiRenderer->EndFrame();
         }
         // Uniform update
@@ -2400,7 +2461,7 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
             Args.Resolution = glm::vec2(std::max(1u, _WindowSize.width / 2),
                                         std::max(1u, _WindowSize.height / 2));
             ShaderResourceManager->UpdateEntrieBuffer(CurrentFrame, "GameArgsPrepass", Args);
-            ShaderResourceManager->UpdateEntrieBuffer(CurrentFrame, "BlackHoleArgs", Scene.BlackHole);
+            UploadBlackHoleArgs(CurrentFrame, Scene.BlackHole);
         }
         else
         {
@@ -2427,9 +2488,7 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
                 BlackHoleArgs.BlackHoleRelativeDiskTangen = (glm::mat4_cast(_FreeCamera->GetOrientation()) * glm::vec4(1.0f, 0.0f, 0.0f, 0.0f));
                 BlackHoleArgs.CameraVelocity = glm::vec4(0.0f, 0.0f, 0.0f, 0.0f);
 
-                SetBlackHoleDefaults(BlackHoleArgs);
                 BlackHoleArgs.BlackHoleTime = GameTime * kSpeedOfLight / Rs / kLightYearToMeter;
-                BlackHoleArgs.Q2 =(pow(g_Q,2.0)+ pow(g_P, 2.0));
 
 
 
@@ -2494,7 +2553,6 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
                 BlackHoleArgs.BlackHoleRelativePosRs = glm::vec4(glm::vec3(_FreeCamera->GetViewMatrix() * glm::vec4(0.0f, 0.0f, -0.000f, 1.0f)) / Rs, 1.0);
                 BlackHoleArgs.BlackHoleRelativeDiskNormal = (glm::mat4_cast(_FreeCamera->GetOrientation()) * glm::vec4(0.0f, 1.0f, 0.0f, 0.0f));
                 BlackHoleArgs.BlackHoleRelativeDiskTangen = (glm::mat4_cast(_FreeCamera->GetOrientation()) * glm::vec4(1.0f, 0.0f, 0.0f, 0.0f));
-                BlackHoleArgs.Q2 = (pow(g_Q, 2.0) + pow(g_P, 2.0));
 
 
 
@@ -2527,9 +2585,11 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
            // }
            // _FreeCamera->ProcessMouseMovement(10, 0);
                         // ==================== [修改] 先执行测地线积分以获得当帧最新的准确位置 ====================
+            const float HorizonHalfGapRs = GetSignedHorizonHalfGapRs(BlackHoleArgs.Spin, BlackHoleArgs.Q2);
             if (g_GeodesicMode)
             {
                 float Rs = 2.0 * abs(BlackHoleArgs.BlackHoleMassSol) * kGravityConstant / pow(kSpeedOfLight, 2) * kSolarMass / kLightYearToMeter;
+                const double PhysicalCharge = 0.5 * std::sqrt(static_cast<double>(BlackHoleArgs.Q2));
                 double total_dtau = _DeltaTime * TimeRate * kSpeedOfLight / Rs / kLightYearToMeter;
 
                 double dtau_remaining = std::abs(total_dtau);
@@ -2558,7 +2618,8 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
                     double current_step = std::min(dtau_remaining, safe_dtau);
 
                     // 执行单步积分
-                    GeodesicIntegrator::StepRK4(current_step * dtau_sign, BlackHoleArgs.Spin * 0.5, sqrt(pow(g_Q, 2.0) + pow(g_P, 2.0)) * 0.5);
+                    GeodesicIntegrator::StepRK4(current_step * dtau_sign, BlackHoleArgs.Spin * 0.5,
+                                                PhysicalCharge, HorizonHalfGapRs);
                     GeodesicIntegrator::g_ProperTime += (current_step * dtau_sign);
                     dtau_remaining -= current_step;
                     step_count++;
@@ -2618,9 +2679,8 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
             // 2. 物理参数准备
             float M = 0.5f * Rs;
             float a = BlackHoleArgs.Spin * M;      // 物理自旋 a
-            float Q_phys = sqrt(pow(g_Q, 2.0) + pow(g_P, 2.0)) * M;    // 物理电荷 Q (注意量纲跟随M)
             float a2 = a * a;
-            float Q2 = Q_phys * Q_phys;
+            float Q2 = BlackHoleArgs.Q2 * M * M;
 
             // 获取当前帧相机世界坐标及 UniverseSign 更新逻辑
             glm::vec3 currentPos = pos;
@@ -2660,21 +2720,12 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
             float sigma_times_r2 = r2 * r2 + a2 * y2;
             float f = ((2.0f * M * r - Q2) * r2) / sigma_times_r2;
 
-            // 5. 计算视界半径
-            float delta_discriminant = M * M - a2 - Q2;
-            float horizon_outer = 0.0f;
-            float horizon_inner = 0.0f;
-            bool isNakedSingularity = delta_discriminant < 0.0f;
-
-            if (!isNakedSingularity)
-            {
-                float sqrt_delta = std::sqrt(delta_discriminant);
-                horizon_outer = M + sqrt_delta;
-                horizon_inner = M - sqrt_delta;
-            }
+            // 5. 将内视界半径从 Rs 单位换算为与 r 一致的世界单位（光年）
+            const bool HasHorizon = HorizonHalfGapRs >= 0.0f;
+            const float horizon_inner = (0.5f - HorizonHalfGapRs) * Rs;
             static float s_last_r = r; // 记录上一帧的 BL 半径 r
             // 仅在内视界存在且观测模式为 2 时执行
-            if (!isNakedSingularity && BlackHoleArgs.Whitehole == 1)
+            if (HasHorizon && BlackHoleArgs.Whitehole == 1)
             {
                 // 若上一帧还在内视界之外，当前帧进入了内视界（向内穿过）
                 if (s_last_r > horizon_inner && r <= horizon_inner && BlackHoleArgs.UniverseSign == 1.0f)
@@ -2686,12 +2737,7 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
 
             s_last_r = r; // 逻辑判断完后更新 s_last_r 供下一帧使用
 
-            // 紧接着就是：
-            // ShaderResourceManager->UpdateEntrieBuffer(CurrentFrame, "BlackHoleArgs", BlackHoleArgs);
-            // =====================================================================
-            // =====================================================================
-
-            ShaderResourceManager->UpdateEntrieBuffer(CurrentFrame, "BlackHoleArgs", BlackHoleArgs);
+            UploadBlackHoleArgs(CurrentFrame, BlackHoleArgs);
         }
 
         {
@@ -4323,9 +4369,10 @@ void FApplication::RenderDebugUI()
 
     float M = 0.5f; // 以 Rs 为单位，M 恒为 0.5
     float a = BlackHoleArgs.Spin * M;
-    float Q = sqrt(pow(g_Q, 2.0) + pow(g_P, 2.0)) * M;
+    const double Charge = std::sqrt(static_cast<double>(BlackHoleArgs.Q2));
+    const double Q = Charge * M;
     float a2 = a * a;
-    float Q2 = Q * Q;
+    float Q2 = BlackHoleArgs.Q2 * M * M;
 
     // 获取相机位置、朝向和速度矢量，并转化到 Rs 单位空间
     // 获取相机位置、朝向和速度矢量，并转化到 Rs 单位空间
@@ -4401,23 +4448,22 @@ void FApplication::RenderDebugUI()
     // ==========================================
     // [新增] 计算真正的 Boyer-Lindquist 无穷远时钟时 t_BL
     // ==========================================
+    const float HorizonHalfGapRs = GetSignedHorizonHalfGapRs(BlackHoleArgs.Spin, BlackHoleArgs.Q2);
     double t_BL = BlackHoleArgs.BlackHoleTime; // 默认漫游模式直接使用
     if (g_GeodesicMode)
     {
         double Delta = r_ui * r_ui - 2.0 * M * r_ui + a2 + Q2;
         double abs_Delta_safe = std::fmax(std::abs(Delta), 1e-16);
-        double delta_disc = M * M - a2 - Q2;
-
         double F_r = 0.0; // F_r = 2 * \int (2Mr - Q^2)/Delta dr
-        if (delta_disc > 1e-16)
+        if (HorizonHalfGapRs > 1e-8f)
         {
-            double K = std::sqrt(delta_disc);
+            double K = HorizonHalfGapRs;
             double frac = std::abs(r_ui - (M + K)) / std::fmax(std::abs(r_ui - (M - K)), 1e-16);
             F_r = 2.0 * M * std::log(abs_Delta_safe) + ((2.0 * M * M - Q2) / K) * std::log(std::fmax(frac, 1e-16));
         }
-        else if (delta_disc < -1e-16)
+        else if (HorizonHalfGapRs < -1e-8f)
         {
-            double K = std::sqrt(-delta_disc);
+            double K = -HorizonHalfGapRs;
             double atan_arg = std::atan((r_ui - M) / K);
             F_r = 2.0 * M * std::log(abs_Delta_safe) + (2.0 * (2.0 * M * M - Q2) / K) * atan_arg;
         }
@@ -4536,7 +4582,7 @@ void FApplication::RenderDebugUI()
     ImGui::Text("x: %.4f | y: %.4f | z: %.4f (Rs)", camPos.x, camPos.y, camPos.z);
     float zenithAngleDeg = (glm::length(camPos) > 0.0f) ? glm::degrees(acosf(camPos.y / glm::length(camPos))) : 0.0f;
     ImGui::Text("Zenith Angle: %.4f", zenithAngleDeg);
-    ImGui::Text("Spin (a*): %.4f | Charge (Q*): %.4f", BlackHoleArgs.Spin, sqrt(pow(g_Q, 2.0) + pow(g_P, 2.0)));
+    ImGui::Text("Spin (a*): %.4f | Charge (Q*): %.4f", BlackHoleArgs.Spin, Charge);
     ImGui::Text("Velocity: %.6f c", physical_speed);
 
     if (g_GeodesicMode)
@@ -4597,8 +4643,6 @@ void FApplication::RenderDebugUI()
 
             // 获取当前度规，用于计算内积
             double g_down[4][4], g_up[4][4], dummy_r;
-            double a = BlackHoleArgs.Spin * 0.5;
-            double Q = sqrt(pow(g_Q, 2.0) + pow(g_P, 2.0)) * 0.5;
             GeodesicIntegrator::ComputeMetric(g_GeoState, a, Q, 1.0, g_UniverseSign, g_isOutgoing, g_down, g_up, dummy_r);
 
             auto dot = [&](const double* A, const double* B)
@@ -4735,10 +4779,9 @@ void FApplication::RenderDebugUI()
 
     // 判断所在宇宙状态与裸奇点
     bool isAntiverse = (BlackHoleArgs.UniverseSign < 0.0f);
-    float delta_discriminant = M * M - a2 - Q2;
-    bool isNakedSingularity = (delta_discriminant < 0.0f);
-    float r_outer = isNakedSingularity ? 0.0f : M + std::sqrt(delta_discriminant);
-    float r_inner = isNakedSingularity ? 0.0f : M - std::sqrt(delta_discriminant);
+    bool isNakedSingularity = HorizonHalfGapRs < 0.0f;
+    float r_outer = isNakedSingularity ? 0.0f : M + HorizonHalfGapRs;
+    float r_inner = isNakedSingularity ? 0.0f : M - HorizonHalfGapRs;
 
     // 获取画布信息
     ImDrawList* draw_list = ImGui::GetWindowDrawList();
@@ -5094,8 +5137,8 @@ void FApplication::RenderDebugUI()
     // ==========================================
     if (!isNakedSingularity)
     {
-        double r_plus = M + std::sqrt(delta_discriminant);
-        double r_minus = M - std::sqrt(delta_discriminant);
+        double r_plus = M + static_cast<double>(HorizonHalfGapRs);
+        double r_minus = M - static_cast<double>(HorizonHalfGapRs);
         double kappa_plus = (r_plus - r_minus) / (2.0 * (r_plus * r_plus + a2));
         double kappa_minus = (r_minus - r_plus) / (2.0 * (r_minus * r_minus + a2));
         auto DrawPLine = [&](float c1, float t1, float c2, float t2, ImU32 col, float thick = 1.5f)

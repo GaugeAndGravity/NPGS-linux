@@ -96,7 +96,8 @@ layout(set = 0, binding = 1) uniform BlackHoleArgs
     float iJetShiftMax;                  //喷流蓝移限制
 
     float iBlendWeight;                  //TAA前后帧混合权重。
-    float iDiskShiftMax;                  //吸积盘频移亮度倍率上限
+    float iDiskShiftMax;                  //吸积盘频移系数 g 上限
+    float iSignedHorizonHalfGapRs;        // CPU: ±sqrt(|M²-a²-Q²|) in Rs; negative for naked singularities
 };
 
 layout(set = 1, binding = 0) uniform texture2D iHistoryTex;
@@ -575,12 +576,13 @@ const float EPS = 1e-16; // 防止除0和对数域爆炸的安全容差
 // @param X          inout: 四坐标 (x, y, z, T)  (注：y为自旋轴)
 // @param r_sign     in:    径向符号 (+1.0 或 -1.0)
 // @param P          inout: 协变四动量 (p_x, p_y, p_z, p_T)
-// @param M, a, Q    in:    黑洞三毛参数
+// @param a, Q2      in:    当前黑洞的自旋和电荷平方
 // @param out_to_in  in:    false: In->Out;  true: Out->In
 //
 void transformKerrSchild_YSpin(inout vec4 X, in float r_sign, inout vec4 P, 
-                               in float M, in float a, in float Q2, in bool out_to_in) 
+                               in float a, in float Q2, in bool out_to_in)
 {
+    const float M = CONST_M;
     // 1. 提取变量
     float x = X.x, y = X.y, z = X.z, t = X.w;
     float px = P.x, py = P.y, pz = P.z, pt = P.w;
@@ -619,14 +621,13 @@ void transformKerrSchild_YSpin(inout vec4 X, in float r_sign, inout vec4 P,
     );
 
     // 5. 分析黑洞类型并计算积分函数 F(r) 和 g(r)
-    float delta_disc = M2 - a2 - Q2; 
     float F_r = 0.0;
     float g_r = 0.0;
     float abs_Delta_safe = max(abs(Delta), EPS);
 
-    if (delta_disc > EPS) {
+    if (iSignedHorizonHalfGapRs > 1e-8) {
         // [情形 A: 非极端黑洞]
-        float K = sqrt(delta_disc);
+        float K = iSignedHorizonHalfGapRs;
         float r_plus = M + K;
         float r_minus = M - K;
         
@@ -637,9 +638,9 @@ void transformKerrSchild_YSpin(inout vec4 X, in float r_sign, inout vec4 P,
         F_r = 2.0 * M * ln_Delta + ((2.0 * M2 - Q2) / K) * ln_arg;
         g_r = (a / K) * ln_arg;
         
-    } else if (delta_disc < -EPS) {
+    } else if (iSignedHorizonHalfGapRs < -1e-8) {
         // [情形 B: 裸奇点 (无视界)]
-        float K = sqrt(-delta_disc);
+        float K = -iSignedHorizonHalfGapRs;
         float ln_Delta = log(abs_Delta_safe);
         float atan_arg = atan((r - M) / K);
 
@@ -723,7 +724,7 @@ vec4 GetInitialMomentum(
         // 如果 Shader 当前要求评估的系 (isOutgoing) 与相机所在系不一致，在此换系
         if (isOutgoing != camIsOutgoing) {
             vec4 dummyX = X;
-            transformKerrSchild_YSpin(dummyX, universesign, P_cov_cam, CONST_M, PhysicalSpinA, PhysicalQ2, isOutgoing);
+            transformKerrSchild_YSpin(dummyX, universesign, P_cov_cam, PhysicalSpinA, PhysicalQ2, isOutgoing);
         }
         
         return P_cov_cam;
@@ -1496,7 +1497,7 @@ vec3 GetHazeForce(vec3 pos_Rg, float time, float PhysicalSpinA, float PhysicalQ2
 
 
 vec4 DiskColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
-               vec4 iP_cov, vec4 lastiP_cov, float iE_obs,
+               vec4 iP_cov, vec4 lastiP_cov, float ConservedEnergy,
                float InterRadius, float OuterRadius, float Thin, float Hopper, float Brightmut, float Darkmut, float Reddening, float Saturation, float DiskTemperatureArgument,
                float BlackbodyIntensityExponent, float RedShiftColorExponent, float RedShiftIntensityExponent,
                float PeakTemperature, float ShiftMax, 
@@ -1617,7 +1618,7 @@ vec4 DiskColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
             vec4 Sample_P_cov = mix(lastiP_cov, iP_cov, TimeInterpolant);
             
             if (isoutgoing) {//吸积盘位置定义在ingoing系，插值坐标需要换到ingoing系
-                transformKerrSchild_YSpin(Sample_X, 1.0, Sample_P_cov, 0.5, PhysicalSpinA, PhysicalQ2, true);
+                transformKerrSchild_YSpin(Sample_X, 1.0, Sample_P_cov, PhysicalSpinA, PhysicalQ2, true);
             }
             
             SamplePos = Sample_X.xyz;
@@ -1671,22 +1672,17 @@ vec4 DiskColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
                          float PosTheta = Vec2ToTheta(SamplePos.zx, vec2(cos(-SpiralTheta), sin(-SpiralTheta)));
                          float PosLogarithmicTheta = Vec2ToTheta(SamplePos.zx, vec2(cos(-2.0 * log(max(1e-6, PosR))), sin(-2.0 * log(max(1e-6, PosR)))));
                          
-                         float inv_r = 1.0 / max(1e-6, PosR);
-                         float inv_r2 = inv_r * inv_r;
-                         float V_pot = inv_r - (PhysicalQ2) * inv_r2;
-                         
-                         float g_tt = -(1.0 - V_pot);
-                         float g_tphi = -PhysicalSpinA * V_pot; 
-                         float g_phiphi = PosR * PosR + PhysicalSpinA * PhysicalSpinA + PhysicalSpinA * PhysicalSpinA * V_pot;
-                         float norm_metric = g_tt + 2.0 * AngularVelocity * g_tphi + AngularVelocity * AngularVelocity * g_phiphi;
-                         
-                         float min_norm = -0.01; 
-                         float u_t = inversesqrt(max(abs(min_norm), -norm_metric));
-                         
-                         float P_phi = - SamplePos.x * Sample_P_cov.z + SamplePos.z * Sample_P_cov.x;
-                         float E_emit = u_t * (iE_obs - AngularVelocity * P_phi);
-                         float FreqRatio = 1.0 / max(1e-6, E_emit);//对于圆轨道可以解析计算频移
-                     
+                         // Positive Kerr azimuth is (z, 0, -x) in these coordinates.
+                         vec3 Azimuth = vec3(SamplePos.z, 0.0, -SamplePos.x);
+                         vec4 EmitterVelocity = vec4(AngularVelocity * Azimuth, 1.0);
+                         float VelocityNorm = dot(EmitterVelocity, LowerIndex(EmitterVelocity, geo_emit));
+                         // FP32 cancellation makes the norm unreliable near null.
+                         // Floor -w·w at 1e-4 to limit the boost to u^t <= 100.
+                         EmitterVelocity *= inversesqrt(max(1e-4, -VelocityNorm));
+                         float E_emit = -dot(vec4(Sample_P_cov.xyz, -ConservedEnergy), EmitterVelocity);
+                         // The initial ray momentum has unit energy in the observer's frame.
+                         float FreqRatio = 1.0 / max(1e-6, abs(E_emit));
+
                          float DiskTemperature = pow(DiskTemperatureArgument * pow(1.0 / max(1e-6, PosR), 3.0) * max(1.0 - sqrt(InterRadius / max(1e-6, PosR)), 0.000001), 0.25);//标准薄盘温度
                          float VisionTemperature = DiskTemperature * pow(FreqRatio, RedShiftColorExponent); //黑体谱蓝移还是黑体谱
                          float BrightWithoutRedshift = 0.05 * min(OuterRadius / (1000.0), 1000.0 / OuterRadius) + 0.55 / exp(5.0 * EffectiveRadius) * mix(0.2 + 0.8 * abs(local_Dir.y), 1.0, clamp(GeometricThin - 0.8, 0.2, 1.0)); //对中等厚度盘亮度的修正，额外的温度衰减，减弱薄盘侧视亮度
@@ -1803,16 +1799,12 @@ vec4 DiskColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
                              vec4 B_rad = vec4(SamplePos.x, SamplePos.y, SamplePos.z, 0.0);
                              vec4 B_up = normalize(B_tor) * cosChi + normalize(B_rad) * sinChi;
                              B_up.w = 0.0;
-                         
-                             vec4 u_up_fluid = vec4(AngularVelocity * (-SamplePos.z), 0.0, AngularVelocity * SamplePos.x, 1.0) * u_t;
-                         
-                             vec4 p_up = Sample_P_up;
-                         
+
                              vec4 f_down;
-                             f_down.x =  det3(u_up_fluid.yzw, p_up.yzw, B_up.yzw);
-                             f_down.y = -det3(u_up_fluid.xzw, p_up.xzw, B_up.xzw);
-                             f_down.z =  det3(u_up_fluid.xyw, p_up.xyw, B_up.xyw);
-                             f_down.w = -det3(u_up_fluid.xyz, p_up.xyz, B_up.xyz);
+                             f_down.x =  det3(EmitterVelocity.yzw, Sample_P_up.yzw, B_up.yzw);
+                             f_down.y = -det3(EmitterVelocity.xzw, Sample_P_up.xzw, B_up.xzw);
+                             f_down.z =  det3(EmitterVelocity.xyw, Sample_P_up.xyw, B_up.xyw);
+                             f_down.w = -det3(EmitterVelocity.xyz, Sample_P_up.xyz, B_up.xyz);
                          
                              float f_norm = sqrt(max(1e-12, abs(dot(RaiseIndex(f_down, geo_emit), f_down))));
                              f_down /= f_norm;
@@ -1970,7 +1962,7 @@ vec4 DiskColorPhy(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
             vec4 Sample_P_cov = mix(lastiP_cov, iP_cov, TimeInterpolant);
             
             if (isoutgoing) {
-                transformKerrSchild_YSpin(Sample_X, 1.0, Sample_P_cov, 0.5, PhysicalSpinA, PhysicalQ2, true);
+                transformKerrSchild_YSpin(Sample_X, 1.0, Sample_P_cov, PhysicalSpinA, PhysicalQ2, true);
             }
             
             SamplePos = Sample_X.xyz;
@@ -2211,7 +2203,7 @@ vec4 DiskColortoRed(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
             vec4 Sample_P_cov = mix(lastiP_cov, iP_cov, TimeInterpolant);
             
             if (isoutgoing) {
-                transformKerrSchild_YSpin(Sample_X, 1.0, Sample_P_cov, 0.5, PhysicalSpinA, PhysicalQ2, true);
+                transformKerrSchild_YSpin(Sample_X, 1.0, Sample_P_cov, PhysicalSpinA, PhysicalQ2, true);
             }
             
             SamplePos = Sample_X.xyz;
@@ -2649,7 +2641,7 @@ vec4 JetColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
 
             // --- 3. 统一转换到 Ingoing 坐标系 ---
             if (isoutgoing) {
-                transformKerrSchild_YSpin(Sample_X, 1.0, Sample_P_cov, 0.5, PhysicalSpinA, PhysicalQ2, true);
+                transformKerrSchild_YSpin(Sample_X, 1.0, Sample_P_cov, PhysicalSpinA, PhysicalQ2, true);
             }
             
             vec3 SamplePos = Sample_X.xyz;
@@ -2865,7 +2857,7 @@ vec4 ImageDiskColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
         vec4 tempX = vec4(DiskHitPos, HitTime_disk);
         vec4 dummyP = vec4(0.0);
         float diskSign = (length(DiskHitPos.xz) < abs(PhysicalSpinA)) ? -StartStepSign : StartStepSign;
-        transformKerrSchild_YSpin(tempX, diskSign, dummyP, 0.5, PhysicalSpinA, PhysicalQ2, true);
+        transformKerrSchild_YSpin(tempX, diskSign, dummyP, PhysicalSpinA, PhysicalQ2, true);
         PatternPosDisk = tempX.xyz;
         HitTime_disk = tempX.w; // 顺手补上时间的更新，保证光线时间滞后计算精确
     }
@@ -3054,7 +3046,7 @@ vec4 DensestarColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
             if (isoutgoing) {
                 vec4 tempX = vec4(HitPos, HitTime);
                 vec4 dummyP = vec4(0.0);
-                transformKerrSchild_YSpin(tempX, HitPointSign, dummyP, 0.5, PhysicalSpinA, PhysicalQ2, true);
+                transformKerrSchild_YSpin(tempX, HitPointSign, dummyP, PhysicalSpinA, PhysicalQ2, true);
                 PatternPos = tempX.xyz;
                 PatternTime = tempX.w;
             }
@@ -3230,7 +3222,7 @@ float GetDotDistSq(float tau, vec4 LastRayPos, vec4 RayPos, vec4 T0, vec4 T1,
     // 参考你原代码的写法，传入 true 执行转换
     if (isoutgoing) {
         vec4 dummyP = vec4(0.0);
-        transformKerrSchild_YSpin(exactX_in, signR, dummyP, 0.5, a, Q2, true);
+        transformKerrSchild_YSpin(exactX_in, signR, dummyP, a, Q2, true);
     }
     
     // 3. 提取 Ingoing 系的全局时间
@@ -3406,10 +3398,9 @@ vec4 GridColorSimple(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
     bool CheckPositive = (StartStepSign > 0.0) || (EndStepSign > 0.0);
     bool CheckNegative = (StartStepSign < 0.0) || (EndStepSign < 0.0);
 
-    float HorizonDiscrim = 0.25 - PhysicalSpinA * PhysicalSpinA - PhysicalQ2;
-    float RH_Outer = 0.5 + sqrt(max(0.0, HorizonDiscrim));
-    float RH_Inner = 0.5 - sqrt(max(0.0, HorizonDiscrim));
-    bool HasHorizon = HorizonDiscrim >= 0.0;
+    float RH_Outer = 0.5 + max(0.0, iSignedHorizonHalfGapRs);
+    float RH_Inner = 0.5 - max(0.0, iSignedHorizonHalfGapRs);
+    bool HasHorizon = iSignedHorizonHalfGapRs >= 0.0;
 
     if (CheckPositive) {
         SignedGridRadii[GridCount] = 70.0;
@@ -3509,7 +3500,7 @@ vec4 GridColorSimple(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
                 if (isoutgoing) {
                     vec4 tempX = vec4(HitPos, HitTime);
                     vec4 dummyP = vec4(0.0);
-                    transformKerrSchild_YSpin(tempX, HitPointSign, dummyP, 0.5, PhysicalSpinA, PhysicalQ2, true);
+                    transformKerrSchild_YSpin(tempX, HitPointSign, dummyP, PhysicalSpinA, PhysicalQ2, true);
                     PatternPos = tempX.xyz;
                     PatternTime = tempX.w;
                 }
@@ -3582,7 +3573,7 @@ vec4 GridColorSimple(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
             vec4 tempX = vec4(DiskHitPos, HitTime_disk);
             vec4 dummyP = vec4(0.0);
             float diskSign = (length(DiskHitPos.xz) < abs(PhysicalSpinA)) ? -StartStepSign : StartStepSign;
-            transformKerrSchild_YSpin(tempX, diskSign, dummyP, 0.5, PhysicalSpinA, PhysicalQ2, true);
+            transformKerrSchild_YSpin(tempX, diskSign, dummyP, PhysicalSpinA, PhysicalQ2, true);
             PatternPosDisk = tempX.xyz;
         }
 
@@ -3664,15 +3655,14 @@ vec4 GridColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
     bool CheckPositive = (StartStepSign > 0.0) || (EndStepSign > 0.0);
     bool CheckNegative = (StartStepSign < 0.0) || (EndStepSign < 0.0);
 
-    float HorizonDiscrim = 0.25 - PhysicalSpinA * PhysicalSpinA - PhysicalQ2;
-    float RH_Outer = 0.5 + sqrt(max(0.0, HorizonDiscrim));
-    float RH_Inner = 0.5 - sqrt(max(0.0, HorizonDiscrim));
+    float RH_Outer = 0.5 + max(0.0, iSignedHorizonHalfGapRs);
+    float RH_Inner = 0.5 - max(0.0, iSignedHorizonHalfGapRs);
 
     if (CheckPositive) {
         SignedGridRadii[GridCount++] = RH_Outer * 1.06; 
         SignedGridRadii[GridCount++] = 20.0;
         
-        if (HorizonDiscrim >= 0.0) {
+        if (iSignedHorizonHalfGapRs >= 0.0) {
            SignedGridRadii[GridCount++] = RH_Inner * 0.94; 
         }
     }
@@ -3744,7 +3734,7 @@ vec4 GridColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
                     vec4 tempX = vec4(HitPos, HitTime);
                     vec4 dummyP = vec4(0.0);
                     // out_to_in = true 转换为 Ingoing
-                    transformKerrSchild_YSpin(tempX, HitPointSign, dummyP, 0.5, PhysicalSpinA, PhysicalQ2, true);
+                    transformKerrSchild_YSpin(tempX, HitPointSign, dummyP, PhysicalSpinA, PhysicalQ2, true);
                     PatternPos = tempX.xyz;
                     PatternTime = tempX.w;
                 }
@@ -3796,7 +3786,7 @@ vec4 GridColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
             vec4 tempX = vec4(DiskHitPos, HitTime_disk);
             vec4 dummyP = vec4(0.0);
             float diskSign = (length(DiskHitPos.xz) < abs(PhysicalSpinA)) ? -StartStepSign : StartStepSign;
-            transformKerrSchild_YSpin(tempX, diskSign, dummyP, 0.5, PhysicalSpinA, PhysicalQ2, true);
+            transformKerrSchild_YSpin(tempX, diskSign, dummyP, PhysicalSpinA, PhysicalQ2, true);
             PatternPosDisk = tempX.xyz;
         }
 
@@ -4007,11 +3997,13 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
     float Z2 = sqrt(3.0 * a2 + Z1 * Z1);
     float root_term = sqrt(max(0.0, (3.0 - Z1) * (3.0 + Z1 + 2.0 * Z2))); 
     float Rms_M = 3.0 + Z2 - (sign(iSpinclamp) * root_term); 
-    float RmsRatio = Rms_M / 2.0; 
-    float AccretionEffective = sqrt(max(0.001, 1.0 - (2.0 / 3.0) / Rms_M));
+    // Matter retains E_ISCO of its rest energy; the remainder powers radiation.
+    // The Eddington mass rate is L_Edd / (eta * c^2), using the Kerr ISCO.
+    float RmsEnergy = sqrt(1.0 - (2.0 / 3.0) / Rms_M);
+    float RadiativeEfficiency = 1.0 - RmsEnergy;
 
     const float kPhysicsFactor = 1.52491e30; 
-    float DiskArgument = kPhysicsFactor / iBlackHoleMassSol * (iMu / AccretionEffective) * (iAccretionRate);
+    float DiskArgument = kPhysicsFactor / iBlackHoleMassSol * (iMu / RadiativeEfficiency) * iAccretionRate;
     float PeakTemperature = pow(DiskArgument * 0.05665278, 0.25);
 
     // 自旋/电荷 量纲化
@@ -4019,10 +4011,9 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
     float PhysicalQ2     = iQ2 * CONST_M * CONST_M; 
     
     // 视界位置
-    float HorizonDiscrim = 0.25 - PhysicalSpinA * PhysicalSpinA - PhysicalQ2;
-    float EventHorizonR = 0.5 + sqrt(max(0.0, HorizonDiscrim));
-    float InnerHorizonR = 0.5 - sqrt(max(0.0, HorizonDiscrim));
-    bool  bIsNakedSingularity = HorizonDiscrim < 0.0;
+    float EventHorizonR = 0.5 + max(0.0, iSignedHorizonHalfGapRs);
+    float InnerHorizonR = 0.5 - max(0.0, iSignedHorizonHalfGapRs);
+    bool  bIsNakedSingularity = iSignedHorizonHalfGapRs < 0.0;
 
     // 包围球
     float RaymarchingBoundary = max(max(iOuterRadiusRs + 1.0, 501.0),iSpin*2.0);
@@ -4342,7 +4333,7 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
         vec4 P_cov_wp = P_cov;
         if (isoutgoing) {
             // 如果光线被判定在白洞外流区，临时将其逆变换回 Ingoing 系
-            transformKerrSchild_YSpin(X_wp, CurrentUniverseSign, P_cov_wp, CONST_M, PhysicalSpinA, PhysicalQ2, true);
+            transformKerrSchild_YSpin(X_wp, CurrentUniverseSign, P_cov_wp, PhysicalSpinA, PhysicalQ2, true);
         }
 
         KerrGeometry geo_wp;
@@ -4410,8 +4401,8 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
                 vec4 Y_down = LowerIndex(Y_up, geo_cam);
                 
                 vec4 dummyX1 = X_wp, dummyX2 = X_wp;
-                transformKerrSchild_YSpin(dummyX1, CurrentUniverseSign, R_down, CONST_M, PhysicalSpinA, PhysicalQ2, isoutgoing);
-                transformKerrSchild_YSpin(dummyX2, CurrentUniverseSign, Y_down, CONST_M, PhysicalSpinA, PhysicalQ2, isoutgoing);
+                transformKerrSchild_YSpin(dummyX1, CurrentUniverseSign, R_down, PhysicalSpinA, PhysicalQ2, isoutgoing);
+                transformKerrSchild_YSpin(dummyX2, CurrentUniverseSign, Y_down, PhysicalSpinA, PhysicalQ2, isoutgoing);
                 
                 R_up = RaiseIndex(R_down, geo_wp);
                 Y_up = RaiseIndex(Y_down, geo_wp);
@@ -4855,7 +4846,7 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
     }
     else{
         if (isoutgoing) {
-            transformKerrSchild_YSpin(X_ingoing, CurrentUniverseSign, P_cov_ingoing, CONST_M, PhysicalSpinA, PhysicalQ2, isoutgoing);
+            transformKerrSchild_YSpin(X_ingoing, CurrentUniverseSign, P_cov_ingoing, PhysicalSpinA, PhysicalQ2, isoutgoing);
         }
         LastX_ingoing = X_ingoing;
         LastP_cov_ingoing = P_cov_ingoing; // [新增] 初始化 LastP_cov
@@ -4906,7 +4897,7 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
             // 试探换系
             vec4 test_X = X;
             vec4 test_P = P_cov;
-            transformKerrSchild_YSpin(test_X, CurrentUniverseSign, test_P, CONST_M, PhysicalSpinA, PhysicalQ2, isoutgoing);
+            transformKerrSchild_YSpin(test_X, CurrentUniverseSign, test_P, PhysicalSpinA, PhysicalQ2, isoutgoing);
             
             KerrGeometry test_geo;
             ComputeGeometryScalars(test_X.xyz, PhysicalSpinA, PhysicalQ2, GravityFade, CurrentUniverseSign, !isoutgoing, test_geo);
@@ -5035,7 +5026,7 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
         X_ingoing = X;
         P_cov_ingoing = P_cov;
         if (isoutgoing) {
-            transformKerrSchild_YSpin(X_ingoing, CurrentUniverseSign, P_cov_ingoing, CONST_M, PhysicalSpinA, PhysicalQ2, isoutgoing);
+            transformKerrSchild_YSpin(X_ingoing, CurrentUniverseSign, P_cov_ingoing, PhysicalSpinA, PhysicalQ2, isoutgoing);
         }
 
         
