@@ -46,6 +46,17 @@ LC_ALL=zh_CN.UTF-8 LANGUAGE= ./build/release/bin/npgs
 
 按 `O` 循环选择 `Assets/Textures/Disk/` 中的图片盘；循环结束恢复原有体积盘参数。
 
+体积盘先将物理频移系数 \(g\) 取幂，再对结果限幅：
+
+| 界面控件 | 场景 JSON | 范围 / 默认 | 用途 |
+| --- | --- | --- | --- |
+| `DiskFrequencyShiftExponent` | `disk.frequency_shift_exponent` | `0–4` / `1` | `1` 保留限幅内的物理频移；`0` 关闭频移；介于 `0` 和 `1` 减弱反差，大于 `1` 增强反差。 |
+| `DiskShiftMax` | `disk.shift_max` | `1–64` / `16` | 限制取幂后的频移系数；亮度与色度以同一个限幅结果为基准。 |
+
+旧场景的 `disk.shift_max` 限制的是亮度倍率，新版限制的是频移系数。若想在默认频移指数 `1` 下保留原先开始限幅的位置，可把旧上限取原 `disk.redshift_intensity_exponent` 次根（旧指数须为正）；例如旧上限为 `16`、旧指数为 `4`，新上限可填 `2`。结果需在 `[1, 64]` 内，超出范围的场景会被拒绝。这只对应限幅开始的位置；新版亮度由黑体谱决定。
+
+`RedShiftColorExponent` 和 `RedShiftIntensityExponent` 只作用于图片盘；场景里的 `disk.blackbody_intensity_exponent` 仅为兼容旧文件而保留。`PhotonRingColorTempBoost`（`render.photon_ring_color_temp_boost`）只改变体积盘光子环的色度；亮度另用 `PhotonRingBoost` 调节。
+
 ## 键鼠操作
 
 操作场景前先将焦点移出文本框；UI 捕获输入时，场景快捷键会让位于界面操作。
@@ -108,7 +119,7 @@ NPGS_FONT="$HOME/.local/share/fonts/MyFont.ttf" ./build/release/bin/npgs
 NPGS_ASSET_DIR="$HOME/.local/share/npgs/Assets" ./build/release/bin/npgs
 ```
 
-请用与可执行文件对应的同一次构建或安装生成的完整 `Assets` 树作为自定义资源目录的基础。其中既有 `Shaders/` 下的 SPIR-V，也有 `Textures/SkyFrequencyLut.rgba16f`；升级时只替换 SPIR-V 不够。
+请用与可执行文件对应的同一次构建或安装生成的完整 `Assets` 树作为自定义资源目录的基础。其中既有 `Shaders/` 下的 SPIR-V，也有 `Textures/` 下的天空频移表和黑体色度、亮度表；升级时只替换 SPIR-V 不够。
 
 默认背景 `Textures/Universe0Skybox/` 使用 2MASS 渲染的 HDR 面图。升级已有资源目录时，整目录替换旧天空盒，避免同一面同时存在 JPEG 和 PNG。
 
@@ -126,6 +137,6 @@ NPGS_ASSET_DIR="$HOME/.local/share/npgs/Assets" ./build/release/bin/npgs
 
 - **GLFW 初始化失败**：核对当前 Wayland 会话、`WAYLAND_DISPLAY`、`XDG_RUNTIME_DIR`，以及 GLFW 的 Wayland 后端。
 - **Vulkan 设备或格式不可用**：核对驱动、Vulkan 1.4、统一 graphics / compute / present 队列族，以及[支持的 surface 格式](build.md#平台与工具)。
-- **资源加载失败**：核对 `share/npgs/Assets/` 布局与 `NPGS_ASSET_DIR`。重新构建或安装后，用对应的完整 `Assets` 树更新自定义资源目录，确认其中包含 SPIR-V 和 `Textures/SkyFrequencyLut.rgba16f`。
+- **资源加载失败**：核对 `share/npgs/Assets/` 布局与 `NPGS_ASSET_DIR`。重新构建或安装后，用对应的完整 `Assets` 树更新自定义资源目录。
 - **中文或符号缺字**：安装相应语言字体，或用 `NPGS_FONT` 选择覆盖所需字符的字体。
 - **图片盘不可见**：调小内半径（默认 200），再用 `O` 选择图片盘。

@@ -84,9 +84,38 @@ share/npgs/Assets/
 
 ### 天空频移 LUT
 
-`Textures/SkyFrequencyLut.rgba16f` 由[生成器](../NPGS/Tools/SkyFrequencyLut/generate.py)从 [CIE 1931 2° 数据](../NPGS/Tools/SkyFrequencyLut/cie1931.py)生成。文件没有头部，是一层 mip 的小端 `RGBA16F` 体积纹理，尺寸为 `128×128×65`，按 X、Y、Z 从快到慢排列。前三个通道存每单位输入亮度 \(Y\) 的**线性 sRGB 改变量**，A 通道保留为零。中心切片 \(g=1\) 的改变量为零。黑体与三波长近似之间采用经验过渡带：CIE 1960 的 \(|D_{uv}|\le 0.02\) 时全用黑体分支，\(|D_{uv}|\ge 0.08\) 时全用三波长分支。
+`Textures/SkyFrequencyLut.rgba16f` 的[生成器](../NPGS/Tools/SkyFrequencyLut/generate.py)与下文的黑体 LUT 共用真空波长版 CIE 1931 2° 表和普朗克谱积分，用于构造 CIE 1960 黑体色度轨迹。文件没有头部，是一层 mip 的小端 `RGBA16F` 体积纹理，尺寸为 `128×128×65`，按 X、Y、Z 从快到慢排列。前三个通道存每单位输入亮度 \(Y\) 的**线性 sRGB 改变量**，A 通道保留为零。中心切片 \(g=1\) 的改变量为零。黑体与三波长近似之间采用经验过渡带：CIE 1960 的 \(|D_{uv}|\le 0.02\) 时全用黑体分支，\(|D_{uv}|\ge 0.08\) 时全用三波长分支。
 
-X、Y 轴分别在 \(u\in[0.12,0.46]\)、\(v\in[0.10,0.38]\) 内等距取点；Z 轴映射带符号的 \(\log_2 g\)。默认 \(g\in[1/1.5,1.5]\) 在 \(\log_2 g\) 上等距，外侧各有 8 层，按 \(|\log_2 g|\) 的等比序列延伸至 \(2^{-14}\) 和 \(2^{14}\)。[着色器](../NPGS/Sources/Engine/Shaders/BlackHole_common.glsl#L252) 将坐标映射到体素中心并在边缘夹取，采样后乘回 \(Y\) 再加到输入颜色；\(g^4\) 亮度乘数在表外应用。维护时需同步生成器、[应用端纹理尺寸和采样器](../NPGS/Sources/Program/Application.cpp#L1411)以及着色器坐标映射；加载器仅能据文件长度核对体素数和大小。
+X、Y 轴分别在 \(u\in[0.12,0.46]\)、\(v\in[0.10,0.38]\) 内等距取点；Z 轴映射带符号的 \(\log_2 g\)。默认 \(g\in[1/1.5,1.5]\) 在 \(\log_2 g\) 上等距，外侧各有 8 层，按 \(|\log_2 g|\) 的等比序列延伸至 \(2^{-14}\) 和 \(2^{14}\)。着色器的 [`ShiftSkyColor`](../NPGS/Sources/Engine/Shaders/BlackHole_common.glsl) 将坐标映射到体素中心并在边缘夹取，采样后乘回 \(Y\) 再加到输入颜色；\(g^4\) 亮度乘数在表外应用。维护时需同步生成器、[应用端 `SkyFrequencyLut` 的纹理尺寸和采样器](../NPGS/Sources/Program/Application.cpp)以及着色器坐标映射；加载器仅能据文件长度核对体素数和大小。
+
+### 黑体 LUT
+
+[`Tools/BlackbodyLut/generate.py`](../NPGS/Tools/BlackbodyLut/generate.py) 使用来自 [GR-raytracing](https://gitea.phy-yingjie.wang/wyj/GR-raytracing) 的[真空波长版 CIE 1931 2° 表](../NPGS/Tools/BlackbodyLut/CIE_xyz_1931_2deg_vacuum.csv)积分普朗克谱。本仓库的 CSV 原样取自上游提交 [`d39e233ec0340e423d3c682d1dfdb4b05600fb0b`](https://gitea.phy-yingjie.wang/wyj/GR-raytracing/commit/d39e233ec0340e423d3c682d1dfdb4b05600fb0b) 的 `assets/CIE_xyz_1931_2deg_vacuum.csv`（SHA-256 `d82184a7154db23c8272ffadf6ab897bf87aeacd978efd2f0cb2e76529d70fa2`）。该表用 Ciddor 标准干空气折射率将原表的波长节点换算为真空波长，XYZ 色匹配函数值保持不变。生成器在每个非等宽真空波长区间内线性插值色匹配函数，用两点 Gauss–Legendre 求积，权重包含区间宽度。构建直接读取仓库内的 CSV。
+
+该 CSV 的署名与再分发条款见[资源与许可证](../doc/licensing.md#cie-1931-真空波长表)。
+
+生成的两份无头部纹理各有 256 项：`BlackbodyColor.rgba16f` 存负通道裁零后归一到 \(Y=1\) 的线性 sRGB，`BlackbodyLuminance.r32f` 存 \(\log_2[(Y(T)/T)/(Y(10^5\,\mathrm K)/10^5\,\mathrm K)]\)。两表在 \(\sqrt{100\,\mathrm K/T}\in[0,1]\) 上等距；热端用瑞利–金斯极限，低于 100 K 的亮度从末端值连续地接上以真空波长上界约 830.228 nm 为基准的维恩尾。
+
+两份文件都是小端裸数据，只上传一层 mip；色度表的 A 通道固定为零。调整尺寸或采样坐标时，同步更新生成器、[应用端纹理定义](../NPGS/Sources/Program/Application.cpp)和[着色器的 `BlackbodyLutCoord`](../NPGS/Sources/Engine/Shaders/BlackHole_common.glsl)。加载器按文件长度校验，不能区分等长的其他编码。
+
+表长和亮度标尺的取舍：
+
+- 选型原型直接对 GR 曲线取样，把 \(\ln(Y(T)/(AT))\) 存成 FP32，\(A\) 为 \(Y/T\) 的瑞利–金斯极限。在 \(1/T\in[10^{-9},10^{-2}]\,\mathrm K^{-1}\) 的 28,000 个对数等距点和 \(g\in[0.25,4]\) 的 65 个对数等距点上，按下文相同的 100 K 下限比较亮度比。用真空波长参考重跑后，128、256、512 项的最大抽样相对误差分别约为 **0.435%、0.107%、0.027%**。选 256 项时，色度与亮度纹理合计 **3 KiB**。下文则复核本项目生成的成品纹理。
+- 100 K 的可见光 \(Y\) 已不足 100,000 K 参考亮度的 \(10^{-84}\)，所以表到此为止，更冷处沿用连续的维恩尾近似，不设人为熄灭点。
+- 100,000 K 是热盘的固定亮度标尺，接近仓库有盘场景的盘峰温度。统一用 \(Y(10^5\,\mathrm K)\) 作分母，可保留跨场景由吸积率等参数引起的亮度差；整体亮度仍可用 `Brightmut` 调整。
+
+复核时，先用 `cmake --build build/release --target npgs_resources` 生成纹理，按着色器坐标对量化后的 texel 做理想线性插值。参考 LUT 和表外求值代码均取自与 CSV 相同的 GR-raytracing 提交。参考资产为 `assets/blackbody/cie1931_2deg_xyz_1024.grbblut`（`GRBBLUT4`，SHA-256 `c209bc6c6fab2d9089ee09d430ca4ad88c7fd36b3acfbf99c74e2ec3d7365db0`）。表内按 `log(T)` 对 XYZ 做四点三次插值；表外使用 GR 的 `src/blackbody_common.c`（SHA-256 `613aff6c8e38ae35ceb64fd182bb9bc11f0d4af16aa4ffd15567e5aba9729d28`）中的冷端 `blackbody_low_hybrid_log_xyz` 与热端三项 `blackbody_rayleigh_jeans_xyz`。冷端输出为 \((\ln X,\ln Y,\ln Z)\)，转线性 XYZ 时逐通道取 `exp`；求亮度比时可先用两温度的 \(\ln Y\) 相减，再取指数，以免先还原低温 \(Y\) 时下溢。
+
+- **色度：** 在 400.01–100,000 K 取 10,001 个对数等距点。把参考 XYZ 转为线性 sRGB，负通道裁零并归一到 \(Y=1\)，再与色度纹理的结果比较 CIE 1976 \(u'v'\) 距离；最大抽样差约为 `0.0007404`。
+- **亮度：** 在 100–\(10^9\) K 取 20,000 个对数等距点，与参考的 \(Y(T)/Y(10^5\,\mathrm K)\) 比较；频移取 \(g\in[0.25,4]\) 的 65 个对数等距点，比较 \(Y(gT)/Y(T)\)，只计入原温和移温都不低于 100 K 的样点。两项最大抽样相对误差均约为 **0.108%**。
+
+色度和归一化亮度也用真空波长表逐区间的 16 点 Gauss–Legendre 直接积分复核，最大抽样差在上述取整精度下相同。这些结果不包含 GPU 插值误差，也不验证 NPGS 的 100 K 以下维恩尾。
+
+支持 `R32_SFLOAT` 线性过滤的设备用一次硬件插值查询亮度。否则在启动时为 prepass 和 composite 选择 `BLACKBODY_MANUAL_LUMINANCE_FILTER` 变体，以最近邻采样器绑定同一张表，读取相邻两个 texel 后线性插值，坐标在表端夹取。色度始终用一次硬件插值。
+
+体积盘先将物理频移系数 \(g\) 提到 `disk.frequency_shift_exponent` 次幂（范围 `[0, 4]`），再用 `disk.shift_max` 限幅（范围 `[1, 64]`）。色度和相对亮度 \(Y(T_{\rm obs})/Y(10^5\,\mathrm K)\) 以同一个移温为基准；`render.photon_ring_color_temp_boost` 只额外提高色度的查表温度。指数默认 `1`，保留限幅内的物理频移；`0` 禁用体积盘频移。`disk.blackbody_intensity_exponent` 保留用于读取既有场景，但不再调制体积盘；两个 `redshift_*_exponent` 参数仍用于图片盘。
+
+喷流、致密星和网格共用等 Y 色度表，各自计算亮度。
 
 ### 吸积盘与视界模型
 

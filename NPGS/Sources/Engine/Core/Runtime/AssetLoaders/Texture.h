@@ -169,13 +169,19 @@ private:
     vk::Extent2D                  _ImageExtent;
 };
 
-class FTexture3D : public FTextureBase
+class FRawTexture : public FTextureBase
 {
 public:
     // Uploads one mip of raw data matching an uncompressed color format.
     // Texels are tightly packed, X fastest; no byte-order conversion.
-    FTexture3D(const VmaAllocationCreateInfo& AllocationCreateInfo, const std::string& Filename,
-               vk::Extent3D Extent, vk::Format Format);
+    FRawTexture(const VmaAllocationCreateInfo& AllocationCreateInfo, const std::string& Filename,
+                std::uint32_t Width, vk::Format Format);
+    FRawTexture(const VmaAllocationCreateInfo& AllocationCreateInfo, const std::string& Filename,
+                vk::Extent3D Extent, vk::Format Format);
+
+private:
+    FRawTexture(const VmaAllocationCreateInfo& AllocationCreateInfo, const std::string& Filename,
+                vk::Extent3D Extent, vk::Format Format, vk::ImageType Type, vk::ImageViewType ViewType);
 };
 
 _ASSET_END

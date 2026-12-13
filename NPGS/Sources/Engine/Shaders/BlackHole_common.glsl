@@ -75,7 +75,7 @@ layout(set = 0, binding = 1) uniform BlackHoleArgs
     float iDarkmut;                      //吸积盘不透明度乘数
     float iReddening;                    //吸积盘红化系数
     float iSaturation;                   //吸积盘饱和度
-    float iBlackbodyIntensityExponent;   //吸积盘温度——黑体颜色指数
+    float iBlackbodyIntensityExponent;   //旧场景参数，保留 uniform 槽位
     float iRedShiftColorExponent;        //吸积盘频移——温度指数
     float iRedShiftIntensityExponent;    //吸积盘频移——亮度指数
     float iImageRotationSpeed;           //图片整体自转角速度
@@ -98,6 +98,7 @@ layout(set = 0, binding = 1) uniform BlackHoleArgs
     float iBlendWeight;                  //TAA前后帧混合权重。
     float iDiskShiftMax;                  //吸积盘频移系数 g 上限
     float iSignedHorizonHalfGapRs;        // CPU: ±sqrt(|M²-a²-Q²|) in Rs; negative for naked singularities
+    float iDiskFrequencyShiftExponent;    //体积盘频移系数 g 的观感指数，1 为物理值
 };
 
 layout(set = 1, binding = 0) uniform texture2D iHistoryTex;
@@ -111,6 +112,8 @@ layout(set = 1, binding = 6) uniform samplerCube iAntiground2;
 
 layout(set = 1, binding = 9) uniform sampler2D iImageTexture;
 layout(set = 1, binding = 10) uniform sampler3D iSkyFrequencyLut;
+layout(set = 1, binding = 11) uniform sampler1D iBlackbodyColorLut;
+layout(set = 1, binding = 12) uniform sampler1D iBlackbodyLuminanceLut;
 // =============================================================================
 // SECTION 2: 基础工具函数 (噪声、插值、随机)
 // =============================================================================
@@ -211,14 +214,52 @@ float Shape(float x, float Alpha, float Beta)
 
 const vec3 kLinearRgbLuma = vec3(0.2126729, 0.7151522, 0.0721750);
 
+// Match Tools/BlackbodyLut/generate.py. The sampler clamps at the endpoint
+// texels, which represent T=∞ and 100 K.
+const float kBlackbodyLutSize = 256.0;
+const float kBlackbodyMinTemp = 100.0;
+const float kBlackbodyReferenceTemp = 100000.0;
+
+float BlackbodyLutCoord(float InverseSqrtTemperature)
+{
+    return (InverseSqrtTemperature * (sqrt(kBlackbodyMinTemp) * (kBlackbodyLutSize - 1.0)) + 0.5)
+           / kBlackbodyLutSize;
+}
+
 vec3 KelvinToLinearRgb(float Kelvin)
 {
-    if (Kelvin < 400.01) return vec3(0.0);
-    float Teff = (Kelvin - 6500.0) / (6500.0 * Kelvin);
-    vec3 RgbColor = exp(vec3(2.05539304e4, 2.63463675e4, 3.30145739e4) * Teff);
-    // Normalize to unit linear luminance, with a fade from 400 K to 1000 K.
-    float Brightness = min((Kelvin - 400.0) / 600.0, 1.0);
-    return RgbColor * (Brightness / dot(RgbColor, kLinearRgbLuma));
+    if (Kelvin <= 0.0) return vec3(0.0);
+    return textureLod(iBlackbodyColorLut, BlackbodyLutCoord(inversesqrt(Kelvin)), 0.0).rgb;
+}
+
+vec3 DiskBlackbodyRgb(float ObservedTemperature, float ColorTemperatureScale)
+{
+    if (ObservedTemperature <= 0.0) return vec3(0.0);
+    float InverseSqrtTemperature = inversesqrt(ObservedTemperature);
+    float Coord = BlackbodyLutCoord(InverseSqrtTemperature);
+#ifdef BLACKBODY_MANUAL_LUMINANCE_FILTER
+    // Reproduce linear clamp-to-edge sampling in texel-center coordinates.
+    const int LastTexel = int(kBlackbodyLutSize) - 1;
+    float Index = clamp(Coord * kBlackbodyLutSize - 0.5, 0.0, float(LastTexel));
+    int Lower = int(Index);
+    int Upper = min(Lower + 1, LastTexel);
+    float LogYPerT = mix(texelFetch(iBlackbodyLuminanceLut, Lower, 0).r,
+                         texelFetch(iBlackbodyLuminanceLut, Upper, 0).r, fract(Index));
+#else
+    float LogYPerT = textureLod(iBlackbodyLuminanceLut, Coord, 0.0).r;
+#endif
+    if (ObservedTemperature < kBlackbodyMinTemp)
+    {
+        // Wien tail at the long-wavelength vacuum CIE endpoint, matched
+        // to the table's value. Y/T ~ exp(-hc / (λ k T)) as T approaches zero.
+        const float WienLog2Scale = (1.438776877e7 / 830.2281437635763) * log2(exp(1.0));
+        LogYPerT -= WienLog2Scale * (1.0 / ObservedTemperature - 1.0 / kBlackbodyMinTemp);
+    }
+    float ColorCoord = Coord;
+    if (ColorTemperatureScale != 1.0)
+        ColorCoord = BlackbodyLutCoord(InverseSqrtTemperature * inversesqrt(ColorTemperatureScale));
+    vec3 Color = textureLod(iBlackbodyColorLut, ColorCoord, 0.0).rgb;
+    return Color * ((ObservedTemperature / kBlackbodyReferenceTemp) * exp2(LogYPerT));
 }
 
 vec3 AdjustLinearSaturation(vec3 Color, float Saturation)
@@ -1499,9 +1540,7 @@ vec3 GetHazeForce(vec3 pos_Rg, float time, float PhysicalSpinA, float PhysicalQ2
 vec4 DiskColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
                vec4 iP_cov, vec4 lastiP_cov, float ConservedEnergy,
                float InterRadius, float OuterRadius, float Thin, float Hopper, float Brightmut, float Darkmut, float Reddening, float Saturation, float DiskTemperatureArgument,
-               float BlackbodyIntensityExponent, float RedShiftColorExponent, float RedShiftIntensityExponent,
-               float PeakTemperature, float ShiftMax, 
-               float PhysicalSpinA, 
+               float PhysicalSpinA,
                float PhysicalQ2, bool isoutgoing,
                float ThetaInShell,
                inout float RayMarchPhase,
@@ -1682,11 +1721,15 @@ vec4 DiskColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
                          float E_emit = -dot(vec4(Sample_P_cov.xyz, -ConservedEnergy), EmitterVelocity);
                          // The initial ray momentum has unit energy in the observer's frame.
                          float FreqRatio = 1.0 / max(1e-6, abs(E_emit));
+                         if (iDiskFrequencyShiftExponent != 1.0)
+                             FreqRatio = iDiskFrequencyShiftExponent == 0.0
+                                 ? 1.0 : pow(FreqRatio, iDiskFrequencyShiftExponent);
+                         FreqRatio = min(FreqRatio, iDiskShiftMax);
 
-                         float DiskTemperature = pow(DiskTemperatureArgument * pow(1.0 / max(1e-6, PosR), 3.0) * max(1.0 - sqrt(InterRadius / max(1e-6, PosR)), 0.000001), 0.25);//标准薄盘温度
-                         float VisionTemperature = DiskTemperature * pow(FreqRatio, RedShiftColorExponent); //黑体谱蓝移还是黑体谱
-                         float BrightWithoutRedshift = 0.05 * min(OuterRadius / (1000.0), 1000.0 / OuterRadius) + 0.55 / exp(5.0 * EffectiveRadius) * mix(0.2 + 0.8 * abs(local_Dir.y), 1.0, clamp(GeometricThin - 0.8, 0.2, 1.0)); //对中等厚度盘亮度的修正，额外的温度衰减，减弱薄盘侧视亮度
-                         BrightWithoutRedshift *= pow(DiskTemperature / PeakTemperature, BlackbodyIntensityExponent); 
+                         float DiskTemperature = pow(DiskTemperatureArgument * pow(1.0 / max(1e-6, PosR), 3.0) * max(1.0 - sqrt(InterRadius / max(1e-6, PosR)), 0.0), 0.25);//标准薄盘温度
+                         float ObservedTemperature = DiskTemperature * FreqRatio;
+                          // 按盘厚和视角修正亮度，减弱薄盘的侧视亮度。
+                          float ThicknessBrightness = 0.05 * min(OuterRadius / (1000.0), 1000.0 / OuterRadius) + 0.55 / exp(5.0 * EffectiveRadius) * mix(0.2 + 0.8 * abs(local_Dir.y), 1.0, clamp(GeometricThin - 0.8, 0.2, 1.0));
                          
                          float RotPosR = PosR + 0.25 / 3.0 * EmissionTime;
                          float Density = DenAndThiFactor;
@@ -1724,7 +1767,7 @@ vec4 DiskColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
                          }
                          //光子环增亮增蓝
                          SampleColor.xyz *= 1.0 + clamp(iPhotonRingBoost, 0.0, 10.0) * clamp(0.3 * ThetaInShell - 0.1, 0.0, 1.0);
-                         VisionTemperature *= 1.0 + clamp(iPhotonRingColorTempBoost, 0.0, 10.0) * clamp(0.3 * ThetaInShell - 0.1, 0.0, 1.0);
+                         float ColorTemperatureScale = 1.0 + clamp(iPhotonRingColorTempBoost, 0.0, 10.0) * clamp(0.3 * ThetaInShell - 0.1, 0.0, 1.0);
                          //内层整体自转云
                          float InnerAngVel = GetKeplerianAngularVelocity(max(3.0, InterRadius), 1.0, PhysicalSpinA, PhysicalQ2);
                          float InnerCloudTimePhase = kPi / (kPi / max(1e-6, InnerAngVel)) * EmissionTime; 
@@ -1752,8 +1795,9 @@ vec4 DiskColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
                              }
                          }
                      
-                          SampleColor.xyz *= BrightWithoutRedshift * KelvinToLinearRgb(VisionTemperature);
-                         SampleColor.xyz *= min(pow(FreqRatio, RedShiftIntensityExponent), ShiftMax); 
+                         // Liouville transport maps a Planck spectrum at T to
+                         // one at gT, including its visible luminance.
+                         SampleColor.xyz *= ThicknessBrightness * DiskBlackbodyRgb(ObservedTemperature, ColorTemperatureScale);
                          SampleColor.xyz *= min(1.0, 1.3 * (OuterRadius - PosR) / (OuterRadius - InterRadius)); //内侧增亮
                          SampleColor.a   *= 0.125;
                          
@@ -1839,717 +1883,6 @@ vec4 DiskColor(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
             }
         }
     }
-    return CurrentResult;
-}
-vec4 DiskColorPhy(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
-               vec4 iP_cov, vec4 lastiP_cov, float iE_obs,
-               float InterRadius, float OuterRadius, float Thin, float Hopper, float Brightmut, float Darkmut, float Reddening, float Saturation, float DiskTemperatureArgument,
-               float BlackbodyIntensityExponent, float RedShiftColorExponent, float RedShiftIntensityExponent,
-               float PeakTemperature, float ShiftMax, 
-               float PhysicalSpinA, 
-               float PhysicalQ2, bool isoutgoing,
-               float ThetaInShell,
-               inout float RayMarchPhase,
-               vec2 WP_CamX, vec2 WP_CamY, inout vec2 StokesQU
-               ) 
-{
-    vec4 CurrentResult = BaseColor;
-
-    float MaxDiskHalfHeight = Thin + max(0.0, Hopper * OuterRadius) + 2.0; 
-    if (LastRayPos.y > MaxDiskHalfHeight && RayPos.y > MaxDiskHalfHeight) return BaseColor;
-    if (LastRayPos.y < -MaxDiskHalfHeight && RayPos.y < -MaxDiskHalfHeight) return BaseColor;
-
-    vec2 P0 = LastRayPos.xz;
-    vec2 P1 = RayPos.xz;
-    vec2 V  = P1 - P0;
-    float LenSq = dot(V, V);
-    float t_closest = (LenSq > 1e-8) ? clamp(-dot(P0, V) / LenSq, 0.0, 1.0) : 0.0;
-    vec2 ClosestPoint = P0 + V * t_closest;
-    if (dot(ClosestPoint, ClosestPoint) > (OuterRadius * 1.1) * (OuterRadius * 1.1)) return BaseColor;
-
-    vec3 StartPos = LastRayPos.xyz; 
-    vec3 EndPos   = RayPos.xyz;
-    vec3 ChordDelta = EndPos - StartPos;
-    vec3 ChordDir = length(ChordDelta) > 1e-8 ? normalize(ChordDelta) : vec3(0.0, 1.0, 0.0);
-
-    // --- 【同步：利用局域度规计算空间固有距离（Proper Distance）】 ---
-    vec3 MidPos = 0.5 * (StartPos + EndPos);
-    KerrGeometry geo_mid;
-    ComputeGeometryScalars(MidPos, PhysicalSpinA, PhysicalQ2, 1.0, 1.0, isoutgoing, geo_mid);
-    float l_dot_dx = dot(geo_mid.l_down.xyz, ChordDelta);
-    float proper_dist = sqrt(max(1e-9, dot(ChordDelta, ChordDelta) + geo_mid.f * l_dot_dx * l_dot_dx));
-
-    float StartTimeLag = LastRayPos.w;
-    float EndTimeLag   = RayPos.w;
-
-    float R_Start = KerrSchildRadius(StartPos, PhysicalSpinA, 1.0);
-    float R_End   = KerrSchildRadius(RayPos.xyz, PhysicalSpinA, 1.0);
-    if (max(R_Start, R_End) < InterRadius * 0.9) return BaseColor;
-
-    // 替换 StepLength
-    float TotalDist = proper_dist; 
-    float TraveledDist = 0.0;
-    
-    int SafetyLoopCount = 0;
-    const int MaxLoops = 114514; 
-
-    while (TraveledDist < TotalDist && SafetyLoopCount < MaxLoops)
-    {
-        if (CurrentResult.a > 0.99) break;
-        SafetyLoopCount++;
-
-        vec3 CurrentPos = mix(StartPos, EndPos, clamp(TraveledDist / max(1e-9, TotalDist), 0.0, 1.0));
-        float DistanceToBlackHole = length(CurrentPos); 
-        
-        float SmallStepBoundary = max(OuterRadius, 12.0);
-        float StepSize = 1.0; 
-        
-        StepSize *= 0.15 + 0.25 * min(max(0.0, 0.5 * (0.5 * DistanceToBlackHole / max(10.0 , SmallStepBoundary) - 1.0)), 1.0);
-        if ((DistanceToBlackHole) >= 2.0 * SmallStepBoundary) StepSize *= DistanceToBlackHole;
-        else if ((DistanceToBlackHole) >= 1.0 * SmallStepBoundary) StepSize *= ((1.0 + 0.25 * max(DistanceToBlackHole - 12.0, 0.0)) * (2.0 * SmallStepBoundary - DistanceToBlackHole) + DistanceToBlackHole * (DistanceToBlackHole - SmallStepBoundary)) / SmallStepBoundary;
-        else StepSize *= min(1.0 + 0.25 * max(DistanceToBlackHole - 12.0, 0.0), DistanceToBlackHole);
-        
-        StepSize = max(0.01, StepSize); 
-
-        // 同步相位的步进逻辑
-        float DistToNextSample = RayMarchPhase * StepSize;
-        float NextTarget = min(TotalDist, TraveledDist + DistToNextSample);
-
-        vec3 PosPrev = mix(StartPos, EndPos, clamp(TraveledDist / max(1e-9, TotalDist), 0.0, 1.0));
-        vec3 PosNext = mix(StartPos, EndPos, clamp(NextTarget / max(1e-9, TotalDist), 0.0, 1.0));
-
-        bool crossed = (PosPrev.y * PosNext.y < 0.0);
-        bool shouldSample = false;
-        vec3 SamplePos = PosNext;
-        crossed = false;
-
-        if (crossed)
-        {
-            float t_cross = abs(PosPrev.y) / max(1e-9, abs(PosPrev.y) + abs(PosNext.y));
-            vec3 CPoint = mix(PosPrev, PosNext, t_cross);
-            
-            SamplePos = CPoint + min(Thin, length(CPoint - PosPrev)) * ChordDir * (-1.0 + 2.0 * RandomStep(10000.0 * (CPoint.zx / OuterRadius), fract(iTime * 1.0 + 0.5)));
-            shouldSample = true;
-            
-            RayMarchPhase = 1.0;
-            TraveledDist = NextTarget; 
-        }
-        else
-        {
-            if (NextTarget < TotalDist)
-            {
-                SamplePos = PosNext;
-                shouldSample = true;
-                RayMarchPhase = 1.0;
-                TraveledDist = NextTarget;
-            }
-            else
-            {
-                float DistanceTraveled = TotalDist - TraveledDist;
-                RayMarchPhase -= DistanceTraveled / StepSize;
-                if (RayMarchPhase < 0.0) RayMarchPhase = 0.0;
-                TraveledDist = TotalDist;
-            }
-        }
-
-        if (shouldSample)
-        {
-            float TimeInterpolant = min(1.0, TraveledDist / max(1e-9, TotalDist));
-            float CurrentRayTimeLag = mix(StartTimeLag, EndTimeLag, TimeInterpolant);
-            
-            // --- 【同步：动量插值与坐标变换】 ---
-            vec4 Sample_X = vec4(SamplePos, CurrentRayTimeLag);
-            vec4 Sample_P_cov = mix(lastiP_cov, iP_cov, TimeInterpolant);
-            
-            if (isoutgoing) {
-                transformKerrSchild_YSpin(Sample_X, 1.0, Sample_P_cov, PhysicalSpinA, PhysicalQ2, true);
-            }
-            
-            SamplePos = Sample_X.xyz;
-            float EmissionTime = iBlackHoleTime + Sample_X.w;
-
-            float PosR = KerrSchildRadius(SamplePos, PhysicalSpinA, 1.0);
-            float PosY = SamplePos.y;
-            
-            float GeometricThin = length(SamplePos.xz) * Hopper + Thin;
-            float UnionBound = (GeometricThin * 1.0);
-
-            if (abs(PosY) < UnionBound && PosR < OuterRadius && PosR > InterRadius)
-            {
-                 // --- 【同步：局域度规与逆变动量提升】 ---
-                 KerrGeometry geo_emit;
-                 ComputeGeometryScalars(SamplePos, PhysicalSpinA, PhysicalQ2, 1.0, 1.0, false, geo_emit);
-                 vec4 Sample_P_up = RaiseIndex(Sample_P_cov, geo_emit);
-
-                 float AngularVelocity = GetKeplerianAngularVelocity(max(InterRadius, PosR), 1.0, PhysicalSpinA, PhysicalQ2);
-                 
-                 float inv_r = 1.0 / max(1e-6, PosR);
-                 float inv_r2 = inv_r * inv_r;
-                 
-                 float V_pot = inv_r - (PhysicalQ2) * inv_r2;
-                 
-                 float g_tt = -(1.0 - V_pot);
-                 float g_tphi = -PhysicalSpinA * V_pot; 
-                 float g_phiphi = PosR * PosR + PhysicalSpinA * PhysicalSpinA + PhysicalSpinA * PhysicalSpinA * V_pot;
-                 
-                 float norm_metric = g_tt + 2.0 * AngularVelocity * g_tphi + AngularVelocity * AngularVelocity * g_phiphi;
-                 
-                 float min_norm = -0.01; 
-                 float u_t = inversesqrt(max(abs(min_norm), -norm_metric));
-                 
-                 // --- 【同步：角动量计算使用插值后的 Sample_P_cov】 ---
-                 float P_phi = - SamplePos.x * Sample_P_cov.z + SamplePos.z * Sample_P_cov.x;
-                 
-                 float E_emit = u_t * (iE_obs - AngularVelocity * P_phi);
-                 float FreqRatio = 1.0 / max(1e-6, E_emit);
-                 if(E_emit < 0.0) FreqRatio = 0.0;
-
-                 float DiskTemperature = pow(DiskTemperatureArgument * pow(1.0 / max(1e-6, PosR), 3.0) * max(1.0 - sqrt(InterRadius / max(1e-6, PosR)), 0.000001), 0.25);
-                 float VisionTemperature = DiskTemperature * pow(FreqRatio, RedShiftColorExponent); 
-                 float BrightWithoutRedshift = 1.0;
-                 BrightWithoutRedshift *= pow(DiskTemperature / PeakTemperature, BlackbodyIntensityExponent); 
-                 
-                 float Density = 1.0;
-                 vec4 SampleColor = vec4(0.0);
-
-                 SampleColor.xyz = vec3(BrightWithoutRedshift);
-                 SampleColor.a = Density;
-
-                  SampleColor.xyz *= KelvinToLinearRgb(VisionTemperature);
-                 SampleColor.xyz *= pow(FreqRatio, RedShiftIntensityExponent); 
-
-                 SampleColor.xyz *= Brightmut;
-                 SampleColor.a   *= Darkmut;
-
-                 SampleColor.xyz *= pow(InterRadius / 1.0, 4.0);
-
-                 bool IsPositiveEnergy = iE_obs > 0.0;
-                 if (!IsPositiveEnergy) 
-                 {
-                     float cMax = max(max(SampleColor.r, SampleColor.g), SampleColor.b);
-                     float cMin = min(min(SampleColor.r, SampleColor.g), SampleColor.b);
-                     SampleColor.rgb = vec3(cMax + cMin) - SampleColor.rgb;
-                     if(iWhitehole==0) SampleColor.rgba=vec4(0.0);
-                 }
-
-                 vec4 StepColor = SampleColor * StepSize;
-
-                 // =========================================================
-                 // [更新] 偏振计算
-                 // =========================================================
-                 if (iPolarization != 0) {
-                     float chi = -0.7; 
-                     float cosChi = cos(chi);
-                     float sinChi = sin(chi);
-                     
-                     vec4 B_tor = vec4(-SamplePos.z, 0.0, SamplePos.x, 0.0);
-                     vec4 B_rad = vec4(SamplePos.x, SamplePos.y, SamplePos.z, 0.0);
-                     vec4 B_up = normalize(B_tor) * cosChi + normalize(B_rad) * sinChi;
-                     B_up.w = 0.0;
-                 
-                     vec4 u_up_fluid = vec4(AngularVelocity * (-SamplePos.z), 0.0, AngularVelocity * SamplePos.x, 1.0) * u_t;
-                 
-                     // --- 【同步：使用插值并计算出的 Sample_P_up】 ---
-                     vec4 p_up = Sample_P_up;
-                 
-                     vec4 f_down;
-                     f_down.x =  det3(u_up_fluid.yzw, p_up.yzw, B_up.yzw);
-                     f_down.y = -det3(u_up_fluid.xzw, p_up.xzw, B_up.xzw);
-                     f_down.z =  det3(u_up_fluid.xyw, p_up.xyw, B_up.xyw);
-                     f_down.w = -det3(u_up_fluid.xyz, p_up.xyz, B_up.xyz);
-                 
-                     float f_norm = sqrt(max(1e-12, abs(dot(RaiseIndex(f_down, geo_emit), f_down))));
-                     f_down /= f_norm;
-                 
-                     // --- 【同步：传入插值后的 Sample_P_cov】 ---
-                     vec4 Emit_X = vec4(SamplePos, EmissionTime);
-                     vec2 WP_emit = GetWalkerPenrose(Emit_X, Sample_P_cov, f_down, PhysicalSpinA, PhysicalQ2, PosR);
-                     
-                     vec2 ScreenAmps = SolvePolarization(WP_emit, WP_CamX, WP_CamY);
-                     
-                     float weight = (SampleColor.r + SampleColor.g + SampleColor.b) * StepSize * pow(1.0 - CurrentResult.a, 1.0);
-                     StokesQU.x += (ScreenAmps.x * ScreenAmps.x - ScreenAmps.y * ScreenAmps.y) * weight;
-                     StokesQU.y += (2.0 * ScreenAmps.x * ScreenAmps.y) * weight;
-                 }
-                 // =========================================================
-
-                 // 简化的颜色叠加逻辑
-                 CurrentResult = CurrentResult + StepColor * pow((1.0 - CurrentResult.a), 1.0);
-            }
-        }
-    }
-    
-    return CurrentResult;
-}
-
-vec4 DiskColortoRed(vec4 BaseColor, vec4 RayPos, vec4 LastRayPos,
-               vec4 iP_cov, vec4 lastiP_cov, float iE_obs,
-               float InterRadius, float OuterRadius, float Thin, float Hopper, float Brightmut, float Darkmut, float Reddening, float Saturation, float DiskTemperatureArgument,
-               float BlackbodyIntensityExponent, float RedShiftColorExponent, float RedShiftIntensityExponent,
-               float PeakTemperature, float ShiftMax, 
-               float PhysicalSpinA, 
-               float PhysicalQ2, bool isoutgoing,
-               float ThetaInShell,
-               inout float RayMarchPhase,
-               vec2 WP_CamX, vec2 WP_CamY, inout vec2 StokesQU
-               ) 
-{
-    vec4 CurrentResult = BaseColor;
-
-    float MaxDiskHalfHeight = Thin + max(0.0, Hopper * OuterRadius) + 2.0; 
-    if (LastRayPos.y > MaxDiskHalfHeight && RayPos.y > MaxDiskHalfHeight) return BaseColor;
-    if (LastRayPos.y < -MaxDiskHalfHeight && RayPos.y < -MaxDiskHalfHeight) return BaseColor;
-
-    vec2 P0 = LastRayPos.xz;
-    vec2 P1 = RayPos.xz;
-    vec2 V  = P1 - P0;
-    float LenSq = dot(V, V);
-    float t_closest = (LenSq > 1e-8) ? clamp(-dot(P0, V) / LenSq, 0.0, 1.0) : 0.0;
-    vec2 ClosestPoint = P0 + V * t_closest;
-    if (dot(ClosestPoint, ClosestPoint) > (OuterRadius * 1.1) * (OuterRadius * 1.1)) return BaseColor;
-
-    vec3 StartPos = LastRayPos.xyz; 
-    vec3 EndPos   = RayPos.xyz;
-    vec3 ChordDelta = EndPos - StartPos;
-    vec3 ChordDir = length(ChordDelta) > 1e-8 ? normalize(ChordDelta) : vec3(0.0, 1.0, 0.0);
-
-    // --- 【同步：利用局域度规计算空间固有距离（Proper Distance）】 ---
-    vec3 MidPos = 0.5 * (StartPos + EndPos);
-    KerrGeometry geo_mid;
-    ComputeGeometryScalars(MidPos, PhysicalSpinA, PhysicalQ2, 1.0, 1.0, isoutgoing, geo_mid);
-    float l_dot_dx = dot(geo_mid.l_down.xyz, ChordDelta);
-    float proper_dist = sqrt(max(1e-9, dot(ChordDelta, ChordDelta) + geo_mid.f * l_dot_dx * l_dot_dx));
-
-    float StartTimeLag = LastRayPos.w;
-    float EndTimeLag   = RayPos.w;
-
-    float R_Start = KerrSchildRadius(StartPos, PhysicalSpinA, 1.0);
-    float R_End   = KerrSchildRadius(RayPos.xyz, PhysicalSpinA, 1.0);
-    if (max(R_Start, R_End) < InterRadius * 0.9) return BaseColor;
-
-    // 替换 StepLength
-    float TotalDist = proper_dist; 
-    float TraveledDist = 0.0;
-    
-    int SafetyLoopCount = 0;
-    const int MaxLoops = 114514; 
-
-    while (TraveledDist < TotalDist && SafetyLoopCount < MaxLoops)
-    {
-        if (CurrentResult.a > 0.99) break;
-        SafetyLoopCount++;
-
-        vec3 CurrentPos = mix(StartPos, EndPos, clamp(TraveledDist / max(1e-9, TotalDist), 0.0, 1.0));
-        float DistanceToBlackHole = length(CurrentPos); 
-        
-        float SmallStepBoundary = max(OuterRadius, 12.0);
-        float StepSize = 1.0; 
-        
-        StepSize *= 0.15 + 0.25 * min(max(0.0, 0.5 * (0.5 * DistanceToBlackHole / max(10.0 , SmallStepBoundary) - 1.0)), 1.0);
-        if ((DistanceToBlackHole) >= 2.0 * SmallStepBoundary) StepSize *= DistanceToBlackHole;
-        else if ((DistanceToBlackHole) >= 1.0 * SmallStepBoundary) StepSize *= ((1.0 + 0.25 * max(DistanceToBlackHole - 12.0, 0.0)) * (2.0 * SmallStepBoundary - DistanceToBlackHole) + DistanceToBlackHole * (DistanceToBlackHole - SmallStepBoundary)) / SmallStepBoundary;
-        else StepSize *= min(1.0 + 0.25 * max(DistanceToBlackHole - 12.0, 0.0), DistanceToBlackHole);
-        
-        StepSize = max(0.01, StepSize); 
-
-        // 同步相位的步进逻辑
-        float DistToNextSample = RayMarchPhase * StepSize;
-        float NextTarget = min(TotalDist, TraveledDist + DistToNextSample);
-
-        vec3 PosPrev = mix(StartPos, EndPos, clamp(TraveledDist / max(1e-9, TotalDist), 0.0, 1.0));
-        vec3 PosNext = mix(StartPos, EndPos, clamp(NextTarget / max(1e-9, TotalDist), 0.0, 1.0));
-
-        bool crossed = (PosPrev.y * PosNext.y < 0.0);
-        bool shouldSample = false;
-        vec3 SamplePos = PosNext;
-        crossed = false;
-
-        if (crossed)
-        {
-            float t_cross = abs(PosPrev.y) / max(1e-9, abs(PosPrev.y) + abs(PosNext.y));
-            vec3 CPoint = mix(PosPrev, PosNext, t_cross);
-            
-            SamplePos = CPoint + min(Thin, length(CPoint - PosPrev)) * ChordDir * (-1.0 + 2.0 * RandomStep(10000.0 * (CPoint.zx / OuterRadius), fract(iTime * 1.0 + 0.5)));
-            shouldSample = true;
-            
-            RayMarchPhase = 1.0;
-            TraveledDist = NextTarget; 
-        }
-        else
-        {
-            if (NextTarget < TotalDist)
-            {
-                SamplePos = PosNext;
-                shouldSample = true;
-                RayMarchPhase = 1.0;
-                TraveledDist = NextTarget;
-            }
-            else
-            {
-                float DistanceTraveled = TotalDist - TraveledDist;
-                RayMarchPhase -= DistanceTraveled / StepSize;
-                if (RayMarchPhase < 0.0) RayMarchPhase = 0.0;
-                TraveledDist = TotalDist;
-            }
-        }
-
-        if (shouldSample)
-        {
-            float TimeInterpolant = min(1.0, TraveledDist / max(1e-9, TotalDist));
-            float CurrentRayTimeLag = mix(StartTimeLag, EndTimeLag, TimeInterpolant);
-            
-            // --- 【同步：动量插值与坐标变换】 ---
-            vec4 Sample_X = vec4(SamplePos, CurrentRayTimeLag);
-            vec4 Sample_P_cov = mix(lastiP_cov, iP_cov, TimeInterpolant);
-            
-            if (isoutgoing) {
-                transformKerrSchild_YSpin(Sample_X, 1.0, Sample_P_cov, PhysicalSpinA, PhysicalQ2, true);
-            }
-            
-            SamplePos = Sample_X.xyz;
-            float EmissionTime = iBlackHoleTime + Sample_X.w;
-
-            float PosR = KerrSchildRadius(SamplePos, PhysicalSpinA, 1.0);
-            float PosY = SamplePos.y;
-            
-            float GeometricThin = length(SamplePos.xz) * Hopper + Thin;
-            float UnionBound = (GeometricThin * 1.0);
-
-            if (abs(PosY) < UnionBound && PosR < OuterRadius && PosR > InterRadius)
-            {
-                 // --- 【同步：局域度规与逆变动量提升】 ---
-                 KerrGeometry geo_emit;
-                 ComputeGeometryScalars(SamplePos, PhysicalSpinA, PhysicalQ2, 1.0, 1.0, false, geo_emit);
-                 vec4 Sample_P_up = RaiseIndex(Sample_P_cov, geo_emit);
-
-                 float AngularVelocity = GetKeplerianAngularVelocity(max(InterRadius, PosR), 1.0, PhysicalSpinA, PhysicalQ2);
-                 
-                 float inv_r = 1.0 / max(1e-6, PosR);
-                 float inv_r2 = inv_r * inv_r;
-                 
-                 float V_pot = inv_r - (PhysicalQ2) * inv_r2;
-                 
-                 float g_tt = -(1.0 - V_pot);
-                 float g_tphi = -PhysicalSpinA * V_pot; 
-                 float g_phiphi = PosR * PosR + PhysicalSpinA * PhysicalSpinA + PhysicalSpinA * PhysicalSpinA * V_pot;
-                 
-                 float norm_metric = g_tt + 2.0 * AngularVelocity * g_tphi + AngularVelocity * AngularVelocity * g_phiphi;
-                 
-                 float min_norm = -0.01; 
-                 float u_t = inversesqrt(max(abs(min_norm), -norm_metric));
-                 
-                 // --- 【同步：角动量计算使用插值后的 Sample_P_cov】 ---
-                 float P_phi = - SamplePos.x * Sample_P_cov.z + SamplePos.z * Sample_P_cov.x;
-                 
-                 float E_emit = u_t * (iE_obs - AngularVelocity * P_phi);
-                 float FreqRatio = 1.0 / max(1e-6, E_emit);
-                 if(E_emit < 0.0) FreqRatio = 0.0;
-
-                 float DiskTemperature = pow(DiskTemperatureArgument * pow(1.0 / max(1e-6, PosR), 3.0) * max(1.0 - sqrt(InterRadius / max(1e-6, PosR)), 0.000001), 0.25);
-                 float VisionTemperature = DiskTemperature * pow(FreqRatio, RedShiftColorExponent); 
-                 float BrightWithoutRedshift = 1.0;
-                 BrightWithoutRedshift *= pow(DiskTemperature / PeakTemperature, BlackbodyIntensityExponent); 
-                 
-                 float Density = 1.0;
-                 vec4 SampleColor = vec4(0.0);
-
-                 SampleColor.xyz = vec3(BrightWithoutRedshift);
-                 SampleColor.a = Density;
-
-                 // 纯红盘特征
-                 SampleColor.xyz *= vec3(1.0, 0.0, 0.0); 
-                 SampleColor.xyz *= pow(FreqRatio, RedShiftIntensityExponent); 
-
-                 SampleColor.xyz *= Brightmut;
-                 SampleColor.a   *= Darkmut;
-
-                 SampleColor.xyz *= pow(InterRadius / 1.0, 4.0);
-
-                 bool IsPositiveEnergy = iE_obs > 0.0;
-                 if (!IsPositiveEnergy) 
-                 {
-                     float cMax = max(max(SampleColor.r, SampleColor.g), SampleColor.b);
-                     float cMin = min(min(SampleColor.r, SampleColor.g), SampleColor.b);
-                     SampleColor.rgb = vec3(cMax + cMin) - SampleColor.rgb;
-                 }
-
-                 vec4 StepColor = SampleColor * StepSize;
-
-                 // =========================================================
-                 // [更新] 偏振计算
-                 // =========================================================
-                 if (iPolarization != 0) {
-                     float chi = -0.7; 
-                     float cosChi = cos(chi);
-                     float sinChi = sin(chi);
-                     
-                     vec4 B_tor = vec4(-SamplePos.z, 0.0, SamplePos.x, 0.0);
-                     vec4 B_rad = vec4(SamplePos.x, SamplePos.y, SamplePos.z, 0.0);
-                     vec4 B_up = normalize(B_tor) * cosChi + normalize(B_rad) * sinChi;
-                     B_up.w = 0.0;
-                 
-                     vec4 u_up_fluid = vec4(AngularVelocity * (-SamplePos.z), 0.0, AngularVelocity * SamplePos.x, 1.0) * u_t;
-                 
-                     // --- 【同步：使用插值并计算出的 Sample_P_up】 ---
-                     vec4 p_up = Sample_P_up;
-                 
-                     vec4 f_down;
-                     f_down.x =  det3(u_up_fluid.yzw, p_up.yzw, B_up.yzw);
-                     f_down.y = -det3(u_up_fluid.xzw, p_up.xzw, B_up.xzw);
-                     f_down.z =  det3(u_up_fluid.xyw, p_up.xyw, B_up.xyw);
-                     f_down.w = -det3(u_up_fluid.xyz, p_up.xyz, B_up.xyz);
-                 
-                     float f_norm = sqrt(max(1e-12, abs(dot(RaiseIndex(f_down, geo_emit), f_down))));
-                     f_down /= f_norm;
-                 
-                     // --- 【同步：传入插值后的 Sample_P_cov】 ---
-                     vec4 Emit_X = vec4(SamplePos, EmissionTime);
-                     vec2 WP_emit = GetWalkerPenrose(Emit_X, Sample_P_cov, f_down, PhysicalSpinA, PhysicalQ2, PosR);
-                     
-                     vec2 ScreenAmps = SolvePolarization(WP_emit, WP_CamX, WP_CamY);
-                     
-                     float weight = (SampleColor.r + SampleColor.g + SampleColor.b) * StepSize * pow(1.0 - CurrentResult.a, 1.0);
-                     StokesQU.x += (ScreenAmps.x * ScreenAmps.x - ScreenAmps.y * ScreenAmps.y) * weight;
-                     StokesQU.y += (2.0 * ScreenAmps.x * ScreenAmps.y) * weight;
-                 }
-                 // =========================================================
-
-                 // 简化的颜色叠加逻辑
-                 CurrentResult = CurrentResult + StepColor * pow((1.0 - CurrentResult.a), 1.0);
-            }
-        }
-    }
-    
-    return CurrentResult;
-}
-
-vec4 DiskColortoBlue(vec4 BaseColor, float StepLength, vec4 RayPos, vec4 LastRayPos,
-               vec3 RayDir, vec3 LastRayDir,vec4 iP_cov, float iE_obs,
-               float InterRadius, float OuterRadius, float Thin, float Hopper, float Brightmut, float Darkmut, float Reddening, float Saturation, float DiskTemperatureArgument,
-               float BlackbodyIntensityExponent, float RedShiftColorExponent, float RedShiftIntensityExponent,
-               float PeakTemperature, float ShiftMax, 
-               float PhysicalSpinA, 
-               float PhysicalQ2, bool isoutgoing,
-               float ThetaInShell,
-               inout float RayMarchPhase 
-               ) 
-{
-    vec4 CurrentResult = BaseColor;
-    
-
-    float MaxDiskHalfHeight = Thin + max(0.0, Hopper * OuterRadius) + 2.0; 
-    if (LastRayPos.y > MaxDiskHalfHeight && RayPos.y > MaxDiskHalfHeight) return BaseColor;
-    if (LastRayPos.y < -MaxDiskHalfHeight && RayPos.y < -MaxDiskHalfHeight) return BaseColor;
-
-    vec2 P0 = LastRayPos.xz;
-    vec2 P1 = RayPos.xz;
-    vec2 V  = P1 - P0;
-    float LenSq = dot(V, V);
-    float t_closest = (LenSq > 1e-8) ? clamp(-dot(P0, V) / LenSq, 0.0, 1.0) : 0.0;
-    vec2 ClosestPoint = P0 + V * t_closest;
-    if (dot(ClosestPoint, ClosestPoint) > (OuterRadius * 1.1) * (OuterRadius * 1.1)) return BaseColor;
-
-    vec3 StartPos = LastRayPos.xyz; 
-    vec3 DirVec   = RayDir; 
-    float StartTimeLag = LastRayPos.w;
-    float EndTimeLag   = RayPos.w;
-
-    float R_Start = KerrSchildRadius(StartPos, PhysicalSpinA, 1.0);
-    float R_End   = KerrSchildRadius(RayPos.xyz, PhysicalSpinA, 1.0);
-    if (max(R_Start, R_End) < InterRadius * 0.9) return BaseColor;
-
-    
-    float TotalDist = StepLength;
-    float TraveledDist = 0.0;
-    
-    int SafetyLoopCount = 0;
-    const int MaxLoops = 114514; 
-
-    while (TraveledDist < TotalDist && SafetyLoopCount < MaxLoops)
-    {
-        if (CurrentResult.a > 0.99) break;
-        SafetyLoopCount++;
-
-        vec3 CurrentPos = StartPos + DirVec * TraveledDist;
-        float DistanceToBlackHole = length(CurrentPos); 
-        
-        // 计算局部密度
-        float SmallStepBoundary = max(OuterRadius, 12.0);
-        float StepSize = 1.0; 
-        
-        StepSize *= 0.15 + 0.25 * min(max(0.0, 0.5 * (0.5 * DistanceToBlackHole / max(10.0 , SmallStepBoundary) - 1.0)), 1.0);
-        if ((DistanceToBlackHole) >= 2.0 * SmallStepBoundary) StepSize *= DistanceToBlackHole;
-        else if ((DistanceToBlackHole) >= 1.0 * SmallStepBoundary) StepSize *= ((1.0 + 0.25 * max(DistanceToBlackHole - 12.0, 0.0)) * (2.0 * SmallStepBoundary - DistanceToBlackHole) + DistanceToBlackHole * (DistanceToBlackHole - SmallStepBoundary)) / SmallStepBoundary;
-        else StepSize *= min(1.0 + 0.25 * max(DistanceToBlackHole - 12.0, 0.0), DistanceToBlackHole);
-        
-        StepSize = max(0.01, StepSize); 
-
-        //  相位与距离计算
-        float DistToNextSample = RayMarchPhase * StepSize;
-        float DistRemainingInRK4 = TotalDist - TraveledDist;
-
-        if (DistToNextSample > DistRemainingInRK4)
-        {
-            // 情况 A：下一个采样点超出了当前的 RK4 步长范围
-            // 我们走完这段剩余距离，但不进行采样
-            // 并更新相位，表示我们已经走了一部分路程
-            
-            float PhaseProgress = DistRemainingInRK4 / StepSize;
-            RayMarchPhase -= PhaseProgress; // 消耗相位
-            
-            // 确保相位数值稳定
-            if(RayMarchPhase < 0.0) RayMarchPhase = 0.0; // 理论不应发生，除非精度误差
-            
-            TraveledDist = TotalDist; // 结束本段积分
-            break;
-        }
-
-        float dt = DistToNextSample;
-        
-        // 移动到采样点
-        TraveledDist += dt;
-        vec3 SamplePos = StartPos + DirVec * TraveledDist;
-        
-        float TimeInterpolant = min(1.0, TraveledDist / max(1e-9, TotalDist));
-        float CurrentRayTimeLag = mix(StartTimeLag, EndTimeLag, TimeInterpolant);
-        float EmissionTime = iBlackHoleTime + CurrentRayTimeLag;
-
-        // 薄盘优化
-        vec3 PreviousPos = CurrentPos; // 这一步的起点
-        //if(PreviousPos.y * SamplePos.y < 0.0)
-        //{
-        //
-        //    vec3 CPoint=(-SamplePos*PreviousPos.y+PreviousPos*SamplePos.y)/(SamplePos.y-PreviousPos.y);
-        //    SamplePos=CPoint+min(Thin,length(CPoint-PreviousPos))*DirVec*(-1.0+2.0*RandomStep(10000.0*(SamplePos.zx/OuterRadius), fract(iTime * 1.0 + 0.5)));
-        //    
-        //
-        //}
-        float PosR = KerrSchildRadius(SamplePos, PhysicalSpinA, 1.0);
-        float PosY = SamplePos.y;
-        
-        float GeometricThin = length(SamplePos.xz) * Hopper+Thin;
-        
-        // 计算内侧云参数与包围盒
-        float InterCloudEffectiveRadius = (PosR - InterRadius) / min(OuterRadius - InterRadius, 12.0);
-        float InnerCloudBound = max(GeometricThin, Thin * 1.0) * max(0.0,1.0 - 5.0 * pow(InterCloudEffectiveRadius, 2.0));
-        
-        // 外层包围盒取主盘与内侧云的并集
-        // GeometricThin * 1.5 是主盘噪声的包围盒，InnerCloudBound 是内侧云的包围盒
-        float UnionBound = (GeometricThin * 1.0);
-
-        if (abs(PosY) < UnionBound && PosR < OuterRadius && PosR > InterRadius)
-        {
-
-
-             {
-                 float AngularVelocity = GetKeplerianAngularVelocity(max(InterRadius, PosR), 1.0, PhysicalSpinA, PhysicalQ2);
-                 
-                 float u = sqrt(max(1e-6, PosR));
-                 float k_cubed = PhysicalSpinA * 0.70710678;
-                 float SpiralTheta;
-                 if (abs(k_cubed) < 0.001 * u * u * u) {
-                     float inv_u = 1.0 / u; float eps3 = k_cubed * pow(inv_u, 3.0);
-                     SpiralTheta = -16.9705627 * inv_u * (1.0 - 0.25 * eps3 + 0.142857 * eps3 * eps3);
-                 } else {
-                     float k = sign(k_cubed) * pow(abs(k_cubed), 0.33333333);
-                     float logTerm = (PosR - k*u + k*k) / max(1e-9, pow(u+k, 2.0));
-                     SpiralTheta = (5.6568542 / k) * (0.5 * log(max(1e-9, logTerm)) + 1.7320508 * (atan(2.0*u - k, 1.7320508 * k) - 1.5707963));
-                 }
-                 float PosTheta = Vec2ToTheta(SamplePos.zx, vec2(cos(-SpiralTheta), sin(-SpiralTheta)));
-                 float PosLogarithmicTheta = Vec2ToTheta(SamplePos.zx, vec2(cos(-2.0 * log(max(1e-6, PosR))), sin(-2.0 * log(max(1e-6, PosR)))));
-                 
-                 
-                 //vec3 FluidVel = AngularVelocity * vec3(SamplePos.z, 0.0, -SamplePos.x);
-                 //vec4 U_fluid_unnorm = vec4(FluidVel, 1.0); 
-                 //KerrGeometry geo_sample;
-                 //ComputeGeometryScalars(SamplePos, PhysicalSpinA, PhysicalQ2, 1.0, 1.0, geo_sample);
-                 //vec4 U_fluid_lower = LowerIndex(U_fluid_unnorm, geo_sample);
-                 //float norm_sq = dot(U_fluid_unnorm, U_fluid_lower);
-                 //vec4 U_fluid = U_fluid_unnorm * inversesqrt(max(1e-6, abs(norm_sq)));
-                 //float E_emit = -dot(iP_cov, U_fluid);
-                 //float FreqRatio =  1.0/ max(1e-6, E_emit);
-                 
-
-                 // [修改]解析法计算红移
-                 float inv_r = 1.0 / max(1e-6, PosR);
-                 float inv_r2 = inv_r * inv_r;
-                 
-                 // 无量纲势能项 (M=0.5 -> 2M=1.0)
-                 float V_pot = inv_r - (PhysicalQ2) * inv_r2;
-                 
-                 // 赤道面度规分量 g_uv
-                 float g_tt = -(1.0 - V_pot);
-                 float g_tphi = -PhysicalSpinA * V_pot; 
-                 float g_phiphi = PosR * PosR + PhysicalSpinA * PhysicalSpinA + PhysicalSpinA * PhysicalSpinA * V_pot;
-                 
-                 // 归一化条件 U.U = -1 => norm * (u^t)^2 = -1
-                 float norm_metric = g_tt + 2.0 * AngularVelocity * g_tphi + AngularVelocity * AngularVelocity * g_phiphi;
-                 
-                 // 防止超光速区域 (norm >= 0) 导致崩溃
-                 float min_norm = -0.01; 
-                 float u_t = inversesqrt(max(abs(min_norm), -norm_metric));
-                 
-                 // 计算角动量 P_phi = x*P_z - z*P_x (这里符号要反一下)
-                 float P_phi = - SamplePos.x * iP_cov.z + SamplePos.z * iP_cov.x;
-                 
-                 // 计算发射能量 E_emit = -u^mu P_mu = u^t * (iE_obs - Omega * P_phi)
-                 // 注：iE_obs 即为传入的守恒能量 E_conserved
-                 float E_emit = u_t * (iE_obs - AngularVelocity * P_phi);
-                 float FreqRatio = 1.0 / max(1e-6, E_emit);
-                 // [修改]解析法计算红移结束
-                 if(E_emit<0.0) FreqRatio =  0.0;
-
-
-
-
-                 float DiskTemperature = pow(DiskTemperatureArgument * pow(1.0 / max(1e-6, PosR), 3.0) * max(1.0 - sqrt(InterRadius / max(1e-6, PosR)), 0.000001), 0.25);
-                 float VisionTemperature = DiskTemperature * pow(FreqRatio, RedShiftColorExponent); 
-                 float BrightWithoutRedshift = 1.0;
-                 BrightWithoutRedshift *= pow(DiskTemperature / PeakTemperature, BlackbodyIntensityExponent); 
-                 
-                 float RotPosR = PosR + 0.25 / 3.0 * EmissionTime;
-                 float Density = 1.0;
-                 
-                 vec4 SampleColor = vec4(0.0);
-
-                 
-
-                     SampleColor.xyz =vec3(BrightWithoutRedshift) ;
-                     SampleColor.a=Density;
-    
-                 SampleColor.xyz *= vec3(0.0,0.0,1.0); 
-                 SampleColor.xyz *= pow(FreqRatio, RedShiftIntensityExponent); 
-                 
-
-                 
-
-                  SampleColor.xyz *= Brightmut;
-                  SampleColor.a   *= Darkmut;
-
-                  SampleColor.xyz*=pow(InterRadius/1.0,4.0);
-
-                 bool IsPositiveEnergy =iE_obs>0.0;
-                 if (!IsPositiveEnergy) 
-                 {
-                     float cMax = max(max(SampleColor.r, SampleColor.g), SampleColor.b);
-                     float cMin = min(min(SampleColor.r, SampleColor.g), SampleColor.b);
-                     SampleColor.rgb = vec3(cMax + cMin) - SampleColor.rgb;
-                 }
-
-
-
-
-
-                 vec4 StepColor = SampleColor * StepSize;
-                 
-
-                 CurrentResult = CurrentResult + StepColor * pow((1.0 - CurrentResult.a), 1.0);
-
-            }
-        }
-        RayMarchPhase = 1.0;
-    }
-    
     return CurrentResult;
 }
 
@@ -4004,7 +3337,6 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
 
     const float kPhysicsFactor = 1.52491e30; 
     float DiskArgument = kPhysicsFactor / iBlackHoleMassSol * (iMu / RadiativeEfficiency) * iAccretionRate;
-    float PeakTemperature = pow(DiskArgument * 0.05665278, 0.25);
 
     // 自旋/电荷 量纲化
     float PhysicalSpinA = iSpin * CONST_M;  
@@ -4280,31 +3612,10 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
     if (bShouldContinueMarchRay) {
        P_cov = GetInitialMomentum(RayDir, X, iObserverMode, iUniverseSign, PhysicalSpinA, PhysicalQ2, GravityFade, isoutgoing);
        
-       // 如果被拦截（观者在该系下变成类空），且允许最大延拓，说明这是向外运动(如出白洞)的观者
-       if (P_cov == vec4(114514.0) && iWhitehole == 1) {    //注意，此处有未定位的bug，导致角度变化
-       //    // 1. 记录旧的坐标用于反解旋转矩阵
-       //    vec4 X_old = X;
-       //    vec4 dummyP = vec4(0.0); // 传入一个假动量，因为我们这步只需要变 X
-       //    
-       //    // 2. 将坐标变换到 Outgoing 系 (out_to_in = false)
-       //    // transformKerrSchild_YSpin(X, iUniverseSign, dummyP, CONST_M, PhysicalSpinA, PhysicalQ2, false);
-       //    
-       //    // 3. 反解旋转矩阵的 sin 和 cos，并同步旋转 RayDir
-       //    float rho2 = X_old.x * X_old.x + X_old.z * X_old.z;
-       //    if (rho2 > 1e-12) {
-       //        float cos_a = (X_old.x * X.x + X_old.z * X.z) / rho2;
-       //        float sin_a = (X_old.z * X.x - X_old.x * X.z) / rho2;
-       //        
-       //        vec3 oldDir = RayDir;
-       //        RayDir.x = oldDir.z * sin_a + oldDir.x * cos_a;
-       //        RayDir.z = oldDir.z * cos_a - oldDir.x * sin_a;
-       //    }
-       //
-       //    // 4. 切换坐标系标识
-           isoutgoing = true; 
-       //    
-       //    // 5. 在正确的 Outgoing 坐标系下，使用变换后的 X 和 RayDir 重新计算合法的初始动量
-           P_cov = GetInitialMomentum(RayDir, X, iObserverMode, iUniverseSign, PhysicalSpinA, PhysicalQ2, GravityFade, isoutgoing);
+        // 如果被拦截（观者在该系下变成类空），且允许最大延拓，说明这是向外运动(如出白洞)的观者
+        if (P_cov == vec4(114514.0) && iWhitehole == 1) {    //注意，此处有未定位的bug，导致角度变化
+            isoutgoing = true;
+            P_cov = GetInitialMomentum(RayDir, X, iObserverMode, iUniverseSign, PhysicalSpinA, PhysicalQ2, GravityFade, isoutgoing);
        }
     }
     if (P_cov == vec4(114514.0))
@@ -5068,7 +4379,6 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
            {
                Result = DiskColor(Result, X, LastX,  P_cov,LastP_cov, E_conserved,
                              iInterRadiusRs, iOuterRadiusRs, iThinRs, iHopper, iBrightmut, iDarkmut, iReddening, iSaturation, DiskArgument, 
-                             iBlackbodyIntensityExponent, iRedShiftColorExponent, iRedShiftIntensityExponent, PeakTemperature, iDiskShiftMax,
                              PhysicalSpinA, 
                              PhysicalQ2, isoutgoing, 
                              ThetaInShell,
@@ -5092,28 +4402,6 @@ TraceResult TraceRay(vec2 FragUv, vec2 Resolution)
                                        iRedShiftColorExponent, iRedShiftIntensityExponent);
                                        }
         }
-        // if (CurrentUniverseSign > 0.0 && iBlackHoleMassSol > 0.0 &&   int(33+iInWhichUniverse-universeoffset)%3==1       )
-        //{
-        //   if(IsAccretionDiskVisible(iInterRadiusRs, iOuterRadiusRs, iThinRs, iHopper, iBrightmut, iDarkmut))
-        //   {
-        //       Result = DiskColortoBlue(Result, ActualStepLength_ingoing, X_ingoing, LastX_ingoing, RayDir_ingoing, LastDir_ingoing, P_cov_ingoing, E_conserved,
-        //                     iInterRadiusRs, iOuterRadiusRs, iThinRs, iHopper, iBrightmut, iDarkmut, iReddening, iSaturation, DiskArgument, 
-        //                     iBlackbodyIntensityExponent, iRedShiftColorExponent, iRedShiftIntensityExponent, PeakTemperature, iDiskShiftMax,
-        //                     clamp(PhysicalSpinA, -0.49, 0.49), 
-        //                     PhysicalQ2, false, 
-        //                     ThetaInShell,
-        //                     RayMarchPhase 
-        //                     ); 
-        //   }
-        //   if(IsJetVisible(iAccretionRate, iJetBrightmut)){
-        //       Result = JetColor(Result, ActualStepLength_ingoing, X_ingoing, LastX_ingoing, RayDir_ingoing, LastDir_ingoing, P_cov_ingoing, E_conserved,
-        //                     iInterRadiusRs, iOuterRadiusRs, iJetRedShiftIntensityExponent, iJetBrightmut, iReddening, iJetSaturation, iAccretionRate, iJetShiftMax, 
-        //                     clamp(PhysicalSpinA, -0.049, 0.049), 
-        //                     PhysicalQ2 , false,
-        //                     RayMarchPhase // <----- 补上被漏掉的这一项
-        //                     ); 
-        //   }
-        //}
         if(iDensestarsurfaceR!=0.0&&(bIsNakedSingularity||iDensestarsurfaceR>EventHorizonR)&&   int(33+iInWhichUniverse-universeoffset)%3==0       )
         {
             Result = DensestarColor(Result, X, LastX, P_cov,LastP_cov,

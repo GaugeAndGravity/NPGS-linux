@@ -164,10 +164,12 @@ void GameScreen::OnEnter()
         menu->AddThrottle("Darkmut", &BlackHoleArgs.Darkmut);
         menu->AddThrottle("Reddening", &BlackHoleArgs.Reddening);
         menu->AddThrottle("Saturation", &BlackHoleArgs.Saturation, 0.1f);
-        menu->AddThrottle("BlackbodyIntensityExponent", &BlackHoleArgs.BlackbodyIntensityExponent);
         menu->AddThrottle("RedShiftColorExponent", &BlackHoleArgs.RedShiftColorExponent);
         menu->AddThrottle("RedShiftIntensityExponent", &BlackHoleArgs.RedShiftIntensityExponent);
-        menu->AddLinear("DiskShiftMax", &BlackHoleArgs.DiskShiftMax, 1.0f, 64.0f);
+        menu->AddLinear("DiskShiftMax", &BlackHoleArgs.DiskShiftMax,
+                        FBlackHoleArgs::kMinDiskShiftLimit, FBlackHoleArgs::kMaxDiskShiftLimit);
+        menu->AddLinear("DiskFrequencyShiftExponent", &BlackHoleArgs.DiskFrequencyShiftExponent,
+                        FBlackHoleArgs::kMinDiskFrequencyShiftExponent, FBlackHoleArgs::kMaxDiskFrequencyShiftExponent);
         menu->AddThrottle("ImageRotationSpeed", &BlackHoleArgs.ImageRotationSpeed);
 
         menu->AddLinear("PolarizationAngle", &BlackHoleArgs.PolarizationAngle,0.0f, 6.28318530716f);

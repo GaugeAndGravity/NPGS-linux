@@ -1144,8 +1144,20 @@ void FTextureCube::CreateCubemap(const std::byte* Sources, vk::Extent2D Extent, 
     _StagingBufferPool->ReleaseBuffer(StagingBuffer);
 }
 
-FTexture3D::FTexture3D(const VmaAllocationCreateInfo& AllocationCreateInfo, const std::string& Filename,
-                       vk::Extent3D Extent, vk::Format Format)
+FRawTexture::FRawTexture(const VmaAllocationCreateInfo& AllocationCreateInfo, const std::string& Filename,
+                         std::uint32_t Width, vk::Format Format)
+    : FRawTexture(AllocationCreateInfo, Filename, {Width, 1, 1}, Format, vk::ImageType::e1D, vk::ImageViewType::e1D)
+{
+}
+
+FRawTexture::FRawTexture(const VmaAllocationCreateInfo& AllocationCreateInfo, const std::string& Filename,
+                         vk::Extent3D Extent, vk::Format Format)
+    : FRawTexture(AllocationCreateInfo, Filename, Extent, Format, vk::ImageType::e3D, vk::ImageViewType::e3D)
+{
+}
+
+FRawTexture::FRawTexture(const VmaAllocationCreateInfo& AllocationCreateInfo, const std::string& Filename,
+                         vk::Extent3D Extent, vk::Format Format, vk::ImageType Type, vk::ImageViewType ViewType)
     : FTextureBase(Graphics::FVulkanContext::GetClassInstance()->GetVmaAllocator(), &AllocationCreateInfo)
 {
     const auto Path = GetAssetFullPath(EAssetType::kTexture, Filename);
@@ -1153,11 +1165,11 @@ FTexture3D::FTexture3D(const VmaAllocationCreateInfo& AllocationCreateInfo, cons
                                      * Graphics::GetFormatInfo(Format).PixelSize);
     std::ifstream File(Path, std::ios::binary | std::ios::ate);
     if (!File || File.tellg() != Size)
-        throw std::runtime_error("Missing or invalid raw 3D texture: " + Path);
+        throw std::runtime_error("Missing or invalid raw texture: " + Path);
 
     std::vector<std::byte> Data(static_cast<std::size_t>(Size));
     if (!File.seekg(0).read(reinterpret_cast<char*>(Data.data()), Size))
-        throw std::runtime_error("Cannot read raw 3D texture: " + Path);
+        throw std::runtime_error("Cannot read raw texture: " + Path);
 
     auto* Pool = Graphics::FStagingBufferPool::GetInstance();
     auto Release = [Pool](Graphics::FStagingBuffer* Buffer) { Pool->ReleaseBuffer(Buffer); };
@@ -1166,8 +1178,7 @@ FTexture3D::FTexture3D(const VmaAllocationCreateInfo& AllocationCreateInfo, cons
         Pool->AcquireBuffer(Data.size(), &StagingCreateInfo), Release);
     StagingBuffer->SubmitBufferData(0, 0, Data.size(), Data.data());
 
-    CreateTextureInternal(StagingBuffer.get(), Format, Format, vk::ImageType::e3D, vk::ImageViewType::e3D,
-                          Extent, {}, 1, false);
+    CreateTextureInternal(StagingBuffer.get(), Format, Format, Type, ViewType, Extent, {}, 1, false);
 }
 
 _ASSET_END

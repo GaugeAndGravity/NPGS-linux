@@ -24,7 +24,7 @@
     "inner_radius_rs": 200, "outer_radius_rs": 25,
     "thickness_rs": 0.75, "hopper": 0.4, "accretion_rate": 0,
     "brightness": 1, "darkness": 0.5, "reddening": 0.3, "saturation": 0,
-    "shift_max": 16, "blackbody_intensity_exponent": 1,
+    "shift_max": 16, "frequency_shift_exponent": 1, "blackbody_intensity_exponent": 1,
     "redshift_color_exponent": 1, "redshift_intensity_exponent": 4,
     "image_rotation_speed": 0.0078093204912,
     "jet_redshift_intensity_exponent": 4, "jet_brightness": 1,

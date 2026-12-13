@@ -123,6 +123,7 @@ constexpr FNumbers DiskNumbers{
     {"accretion_rate", &FBlackHoleArgs::AccretionRate}, {"brightness", &FBlackHoleArgs::Brightmut},
     {"darkness", &FBlackHoleArgs::Darkmut}, {"reddening", &FBlackHoleArgs::Reddening},
     {"saturation", &FBlackHoleArgs::Saturation}, {"shift_max", &FBlackHoleArgs::DiskShiftMax},
+    {"frequency_shift_exponent", &FBlackHoleArgs::DiskFrequencyShiftExponent},
     {"blackbody_intensity_exponent", &FBlackHoleArgs::BlackbodyIntensityExponent},
     {"redshift_color_exponent", &FBlackHoleArgs::RedShiftColorExponent},
     {"redshift_intensity_exponent", &FBlackHoleArgs::RedShiftIntensityExponent},
@@ -218,6 +219,11 @@ FMeasurementScene ReadScene(const FJson& Scene)
     }
     if (Scene.contains("render"))
         ReadParameters(Scene.at("render"), Args, RenderNumbers, RenderFlags);
+    if (Args.DiskShiftMax < FBlackHoleArgs::kMinDiskShiftLimit || Args.DiskShiftMax > FBlackHoleArgs::kMaxDiskShiftLimit)
+        throw std::invalid_argument("disk.shift_max must be in [1, 64]");
+    if (Args.DiskFrequencyShiftExponent < FBlackHoleArgs::kMinDiskFrequencyShiftExponent ||
+        Args.DiskFrequencyShiftExponent > FBlackHoleArgs::kMaxDiskFrequencyShiftExponent)
+        throw std::invalid_argument("disk.frequency_shift_exponent must be in [0, 4]");
     if (Args.BlackHoleMassSol == 0.0f || Args.Q2 < 0.0f ||
         (Args.UniverseSign != 1.0f && Args.UniverseSign != -1.0f) ||
         Args.InterRadiusRs < 0.0f || Args.OuterRadiusRs <= 0.0f || Args.ThinRs < 0.0f ||

@@ -55,6 +55,11 @@ struct FGameArgs
 
 struct FBlackHoleArgs
 {
+    static constexpr float kMinDiskShiftLimit = 1.0f;
+    static constexpr float kMaxDiskShiftLimit = 64.0f;
+    static constexpr float kMinDiskFrequencyShiftExponent = 0.0f;
+    static constexpr float kMaxDiskFrequencyShiftExponent = 4.0f;
+
     glm::mat4x4 InverseCamRot;
     glm::vec4 BlackHoleRelativePosRs;
     glm::vec4 BlackHoleRelativeDiskNormal;
@@ -114,6 +119,7 @@ struct FBlackHoleArgs
     float BlendWeight;
     float DiskShiftMax = 16.0f;
     float SignedHorizonHalfGapRs;
+    float DiskFrequencyShiftExponent = 1.0f;
 };
 
 struct FMatrices
@@ -216,7 +222,8 @@ static_assert(offsetof(FBlackHoleArgs, JetShiftMax) == 376);
 static_assert(offsetof(FBlackHoleArgs, BlendWeight) == 380);
 static_assert(offsetof(FBlackHoleArgs, DiskShiftMax) == 384);
 static_assert(offsetof(FBlackHoleArgs, SignedHorizonHalfGapRs) == 388);
-static_assert(sizeof(FBlackHoleArgs) == 392);
+static_assert(offsetof(FBlackHoleArgs, DiskFrequencyShiftExponent) == 392);
+static_assert(sizeof(FBlackHoleArgs) == 396);
 static_assert(offsetof(FMatrices, View) == 0);
 static_assert(offsetof(FMatrices, Projection) == 64);
 static_assert(offsetof(FMatrices, LightSpaceMatrix) == 128);

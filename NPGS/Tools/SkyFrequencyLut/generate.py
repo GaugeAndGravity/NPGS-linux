@@ -6,7 +6,8 @@ from pathlib import Path
 import struct
 import sys
 
-from cie1931 import CIE_XYZ_1931_2DEG
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "BlackbodyLut"))
+from blackbody_spectrum import quadrature_samples, xyz_over_temperature
 
 
 WIDTH = HEIGHT = 128
@@ -25,17 +26,11 @@ PACK_TEXEL = struct.Struct("<4e")
 
 
 def blackbody_track():
+    samples = quadrature_samples()
     points = []
     for i in range(TRACK_SEGMENTS + 1):
         temperature = 2.0 ** (MIN_LOG_TEMP + i * LOG_TEMP_STEP)
-        x = y = z = 0.0
-        for nm, cx, cy, cz in CIE_XYZ_1931_2DEG:
-            spectrum = (555.0 / nm) ** 5 / math.expm1(1.438776877e7 / (nm * temperature))
-            if nm in (360, 830):
-                spectrum *= 0.5
-            x += spectrum * cx
-            y += spectrum * cy
-            z += spectrum * cz
+        x, y, z = xyz_over_temperature(1.0 / temperature, samples)
         denominator = x + 15.0 * y + 3.0 * z
         points.append((4.0 * x / denominator, 6.0 * y / denominator))
 

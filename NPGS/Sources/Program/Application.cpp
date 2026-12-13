@@ -1442,8 +1442,17 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
         { { 0, 0, offsetof(FQuadOnlyVertex, Position) } },
         { { 0, 0, false } }
     };
-    std::vector<std::string> PrepassShaderFiles({ "ScreenQuad.vert.spv", "BlackHole_prepass.frag.spv" });
-    std::vector<std::string> CompositeShaderFiles({ "ScreenQuad.vert.spv", "BlackHole_composite.frag.spv" });
+    constexpr auto BlackbodyLuminanceFormat = vk::Format::eR32Sfloat;
+    constexpr auto LutFeatures = vk::FormatFeatureFlagBits::eSampledImage |
+        vk::FormatFeatureFlagBits::eTransferSrc | vk::FormatFeatureFlagBits::eTransferDst;
+    constexpr auto LinearFilterFeature = vk::FormatFeatureFlagBits::eSampledImageFilterLinear;
+    const auto LuminanceFormatProperties = physicalDevice.getFormatProperties(BlackbodyLuminanceFormat);
+    RequireOptimalFormatFeatures(BlackbodyLuminanceFormat, LuminanceFormatProperties, LutFeatures, "Blackbody luminance LUT");
+    const bool bLinearLuminance = static_cast<bool>(LuminanceFormatProperties.optimalTilingFeatures & LinearFilterFeature);
+    std::vector<std::string> PrepassShaderFiles({ "ScreenQuad.vert.spv", bLinearLuminance
+        ? "BlackHole_prepass.frag.spv" : "BlackHole_prepass_manual_luminance.frag.spv" });
+    std::vector<std::string> CompositeShaderFiles({ "ScreenQuad.vert.spv", bLinearLuminance
+        ? "BlackHole_composite.frag.spv" : "BlackHole_composite_manual_luminance.frag.spv" });
     std::vector<std::string> PreBloomShaderFiles({ "PreBloom.comp.spv" });
     std::vector<std::string> GaussBlurShaderFiles({ "GaussBlur.comp.spv" });
     std::vector<std::string> BlendShaderFiles({ "ScreenQuad.vert.spv", "ColorBlend.frag.spv" });
@@ -1461,14 +1470,20 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
     AssetManager->AddAsset<Art::FShader>("Blend", BlendShaderFiles, BlendResourceInfo);
     constexpr auto SkyboxFormat = vk::Format::eR8G8B8A8Srgb;
     constexpr auto SkyboxPng16Transfer = Art::FTextureCube::EPng16Transfer::kPq;
-    constexpr auto SkyFrequencyLutFormat = vk::Format::eR16G16B16A16Sfloat;
-    RequireOptimalFormatFeatures(SkyFrequencyLutFormat, physicalDevice.getFormatProperties(SkyFrequencyLutFormat),
-        vk::FormatFeatureFlagBits::eSampledImage | vk::FormatFeatureFlagBits::eSampledImageFilterLinear |
-        vk::FormatFeatureFlagBits::eTransferSrc | vk::FormatFeatureFlagBits::eTransferDst, "Sky frequency LUT");
+    constexpr auto ColorLutFormat = vk::Format::eR16G16B16A16Sfloat;
+    RequireOptimalFormatFeatures(ColorLutFormat, physicalDevice.getFormatProperties(ColorLutFormat),
+                                 LutFeatures | LinearFilterFeature, "Sky frequency and blackbody color LUTs");
     // See Tools/SkyFrequencyLut/generate.py for the raw RGBA16F layout.
-    AssetManager->AddAsset<Art::FTexture3D>(
+    AssetManager->AddAsset<Art::FRawTexture>(
         "SkyFrequencyLut", TextureAllocationCreateInfo, "SkyFrequencyLut.rgba16f",
-        vk::Extent3D(128, 128, 65), SkyFrequencyLutFormat);
+        vk::Extent3D(128, 128, 65), ColorLutFormat);
+    constexpr std::uint32_t BlackbodyLutSize = 256; // Tools/BlackbodyLut/generate.py
+    AssetManager->AddAsset<Art::FRawTexture>(
+        "BlackbodyColor", TextureAllocationCreateInfo, "BlackbodyColor.rgba16f",
+        BlackbodyLutSize, ColorLutFormat);
+    AssetManager->AddAsset<Art::FRawTexture>(
+        "BlackbodyLuminance", TextureAllocationCreateInfo, "BlackbodyLuminance.r32f",
+        BlackbodyLutSize, BlackbodyLuminanceFormat);
     AssetManager->AddAsset<Art::FTextureCube>(
         "Background0", TextureAllocationCreateInfo, "Universe0Skybox", SkyboxFormat, SkyboxFormat,
         vk::ImageCreateFlagBits::eMutableFormat, true, false, SkyboxPng16Transfer);
@@ -1546,7 +1561,9 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
             DiskTexture = AssetManager->GetAsset<Art::FTexture2D>(AssetName);
         }
     }
-    auto* SkyFrequencyLut = AssetManager->GetAsset<Art::FTexture3D>("SkyFrequencyLut");
+    auto* SkyFrequencyLut = AssetManager->GetAsset<Art::FRawTexture>("SkyFrequencyLut");
+    auto* BlackbodyColor = AssetManager->GetAsset<Art::FRawTexture>("BlackbodyColor");
+    auto* BlackbodyLuminance = AssetManager->GetAsset<Art::FRawTexture>("BlackbodyLuminance");
     auto* Background0 = AssetManager->GetAsset<Art::FTextureCube>("Background0");
     auto* Antiground0 = AssetManager->GetAsset<Art::FTextureCube>("Antiground0");
     auto* Background1 = AssetManager->GetAsset<Art::FTextureCube>("Background1");
@@ -1577,7 +1594,7 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
                     "iCamDataCoordisOutgoing","DEBUG","Prepass","Whitehole","InWhichUniverse","Grid","EnableHeatHaze","EnableShadowCulling", "ObserverMode","Polarization","UseImageDisk",
                     "Quality","UniverseSign",
                      "BlackHoleTime","BlackHoleMassSol", "Spin","Q2", "Mu", "AccretionRate","BackShiftMax","DensestarsurfaceR","DensestarBlackbodyIntensityExponent","DensestarRedShiftColorExponent","DensestarRedShiftIntensityExponent","DensestarBrightmut","InterRadiusRs", "OuterRadiusRs","ThinRs","Hopper", "Brightmut","Darkmut","Reddening","Saturation"
-                      , "BlackbodyIntensityExponent","RedShiftColorExponent","RedShiftIntensityExponent","ImageRotationSpeed","PolarizationAngle","HeatHaze","BackgroundBrightmut","PhotonRingBoost","PhotonRingColorTempBoost","BoostRot","JetRedShiftIntensityExponent","JetBrightmut","JetSaturation","JetShiftMax","BlendWeight","DiskShiftMax","SignedHorizonHalfGapRs"},
+                      , "BlackbodyIntensityExponent","RedShiftColorExponent","RedShiftIntensityExponent","ImageRotationSpeed","PolarizationAngle","HeatHaze","BackgroundBrightmut","PhotonRingBoost","PhotonRingColorTempBoost","BoostRot","JetRedShiftIntensityExponent","JetBrightmut","JetSaturation","JetShiftMax","BlendWeight","DiskShiftMax","SignedHorizonHalfGapRs","DiskFrequencyShiftExponent"},
         .Set = 0,
         .Binding = 1,
         .Usage = vk::DescriptorType::eUniformBuffer
@@ -1642,14 +1659,32 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
         .setAddressModeV(vk::SamplerAddressMode::eClampToEdge)
         .setAddressModeW(vk::SamplerAddressMode::eClampToEdge);
     Grt::FVulkanSampler SkyFrequencySampler(SkyFrequencySamplerInfo);
+    std::optional<Grt::FVulkanSampler> BlackbodyLuminancePointSampler;
+    if (!bLinearLuminance)
+    {
+        auto PointLutSamplerInfo = SkyFrequencySamplerInfo;
+        PointLutSamplerInfo.setMagFilter(vk::Filter::eNearest).setMinFilter(vk::Filter::eNearest);
+        BlackbodyLuminancePointSampler.emplace(PointLutSamplerInfo);
+    }
+    const auto& BlackbodyLuminanceSampler = BlackbodyLuminancePointSampler
+        ? *BlackbodyLuminancePointSampler : SkyFrequencySampler;
 
     auto CreatePostDescriptors = [&]() -> void
     {
-        // Prepass traces rays but does not sample the background. Its optimized
-        // set 1 contains only the image-disk sampler at binding 9.
+        // Prepass traces rays but does not sample the background.
         ImageInfos.clear();
         ImageInfos.push_back(DiskTexture->CreateDescriptorImageInfo(Sampler));
         PrepassShader->WriteSharedDescriptors(1, 9, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
+
+        ImageInfos.clear();
+        ImageInfos.push_back(BlackbodyColor->CreateDescriptorImageInfo(SkyFrequencySampler));
+        PrepassShader->WriteSharedDescriptors(1, 11, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
+        CompositeShader->WriteSharedDescriptors(1, 11, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
+
+        ImageInfos.clear();
+        ImageInfos.push_back(BlackbodyLuminance->CreateDescriptorImageInfo(BlackbodyLuminanceSampler));
+        PrepassShader->WriteSharedDescriptors(1, 12, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
+        CompositeShader->WriteSharedDescriptors(1, 12, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
         // 2. Composite Descriptors (Set 1)
         // ----------------------------------------------------
         // Binding 0: History Texture
@@ -3848,6 +3883,7 @@ void FApplication::DumpArgsToJson(const std::string& filepath)
     DUMP_B(RedShiftColorExponent);
     DUMP_B(RedShiftIntensityExponent);
     DUMP_B(DiskShiftMax);
+    DUMP_B(DiskFrequencyShiftExponent);
     DUMP_B(HeatHaze);
     DUMP_B(BackgroundBrightmut);
     DUMP_B(PhotonRingBoost);

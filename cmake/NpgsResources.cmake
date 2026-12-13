@@ -30,18 +30,38 @@ foreach(_asset IN LISTS _assets)
         COMPONENT Resources)
 endforeach()
 find_package(Python3 3.9 COMPONENTS Interpreter REQUIRED)
+set(_blackbody_tool_dir "${PROJECT_SOURCE_DIR}/NPGS/Tools/BlackbodyLut")
+set(_blackbody_spectrum_inputs
+    "${_blackbody_tool_dir}/blackbody_spectrum.py"
+    "${_blackbody_tool_dir}/CIE_xyz_1931_2deg_vacuum.csv")
 set(_sky_lut "Textures/SkyFrequencyLut.rgba16f")
 set(_sky_lut_tool_dir "${PROJECT_SOURCE_DIR}/NPGS/Tools/SkyFrequencyLut")
 add_custom_command(OUTPUT "${NPGS_RESOURCE_DIR}/${_sky_lut}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${NPGS_RESOURCE_DIR}/Textures"
     COMMAND "${Python3_EXECUTABLE}" -B "${_sky_lut_tool_dir}/generate.py" "${NPGS_RESOURCE_DIR}/${_sky_lut}"
-    DEPENDS "${_sky_lut_tool_dir}/generate.py" "${_sky_lut_tool_dir}/cie1931.py"
+    DEPENDS "${_sky_lut_tool_dir}/generate.py" ${_blackbody_spectrum_inputs}
     COMMENT "Bake the shared sky frequency LUT"
     VERBATIM)
 list(APPEND _resource_outputs "${NPGS_RESOURCE_DIR}/${_sky_lut}")
 string(APPEND _manifest "Assets/${_sky_lut}\n")
 install(FILES "${NPGS_RESOURCE_DIR}/${_sky_lut}"
     DESTINATION "${NPGS_INSTALL_RESOURCE_SUBDIR}/Textures" COMPONENT Resources)
+set(_blackbody_color "Textures/BlackbodyColor.rgba16f")
+set(_blackbody_luminance "Textures/BlackbodyLuminance.r32f")
+set(_blackbody_tool "${_blackbody_tool_dir}/generate.py")
+add_custom_command(OUTPUT "${NPGS_RESOURCE_DIR}/${_blackbody_color}" "${NPGS_RESOURCE_DIR}/${_blackbody_luminance}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${NPGS_RESOURCE_DIR}/Textures"
+    COMMAND "${Python3_EXECUTABLE}" -B "${_blackbody_tool}"
+        "${NPGS_RESOURCE_DIR}/${_blackbody_color}" "${NPGS_RESOURCE_DIR}/${_blackbody_luminance}"
+    DEPENDS "${_blackbody_tool}" ${_blackbody_spectrum_inputs}
+    COMMENT "Bake the blackbody chromaticity and luminance LUTs"
+    VERBATIM)
+foreach(_lut IN ITEMS "${_blackbody_color}" "${_blackbody_luminance}")
+    list(APPEND _resource_outputs "${NPGS_RESOURCE_DIR}/${_lut}")
+    string(APPEND _manifest "Assets/${_lut}\n")
+    install(FILES "${NPGS_RESOURCE_DIR}/${_lut}"
+        DESTINATION "${NPGS_INSTALL_RESOURCE_SUBDIR}/Textures" COMPONENT Resources)
+endforeach()
 install(FILES "${PROJECT_SOURCE_DIR}/LICENSE"
     DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/npgs" COMPONENT Resources)
 add_custom_target(npgs_resources ALL DEPENDS ${_resource_outputs})
