@@ -46,7 +46,7 @@ LC_ALL=zh_CN.UTF-8 LANGUAGE= ./build/release/bin/npgs
 
 按 `O` 循环选择 `Assets/Textures/Disk/` 中的图片盘；循环结束恢复原有体积盘参数。
 
-体积盘先将物理频移系数 \(g\) 取幂，再对结果限幅：
+体积盘先将物理频移系数 $g$ 取幂，再对结果限幅：
 
 | 界面控件 | 场景 JSON | 范围 / 默认 | 用途 |
 | --- | --- | --- | --- |
