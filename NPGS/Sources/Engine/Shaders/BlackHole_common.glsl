@@ -319,9 +319,17 @@ vec3 ShiftSkyColor(vec3 LinearRgb, float Shift)
     float Slice = 24.0 * min(A, 1.0) + 8.0 * log2(clamp(A, 1.0, OuterRatio)) / log2(OuterRatio);
     const vec3 Size = vec3(128.0, 128.0, 65.0);
     vec3 GridIndex = vec3(UVIndex * (Size.xy - 1.0), 0.5 * (Size.z - 1.0) + sign(LogShift) * Slice);
-    vec3 Delta = textureLod(iSkyFrequencyLut, (GridIndex + 0.5) / Size, 0.0).rgb;
-    vec3 Shifted = max(LinearRgb + XYZ.y * Delta, vec3(0.0));
-    return Shifted * (XYZ.y / max(dot(Shifted, kLinearRgbLuma), 1e-20));
+    vec4 Shifted = textureLod(iSkyFrequencyLut, (GridIndex + 0.5) / Size, 0.0);
+    float ColorY = dot(Shifted.rgb, kLinearRgbLuma);
+    if (ColorY <= 0.0) return vec3(0.0);
+
+    // exp2(a) - 1 loses precision near zero; use its Taylor series there.
+    float X = Shifted.a * 0.6931471805599453;
+    float Gain = Shifted.a < 0.01
+        ? X * (1.0 + X * (0.5 + X / 6.0))
+        : exp2(Shifted.a) - 1.0;
+    // Black texels carry no chromaticity. Remove their dilution of the sampled RGB.
+    return (Shifted.rgb / ColorY) * (XYZ.y * Gain);
 }
 
 //                                                                    立体角比            入射立体角
@@ -378,7 +386,7 @@ vec3 SampleBackground(vec3 Dir, vec3 DirDx, vec3 DirDy, float Shift, float Statu
     if (gl_FragCoord.y/ iResolution.y>0.5&&iDEBUG==6) Backcolor.rgb *= Magnification;//mix(1.0, StarMultiplier, PointSourceMask);
     // =================================================================
 
-    return iBackgroundBrightmut * pow(Shift, 4.0) * ShiftSkyColor(Backcolor.rgb, Shift);
+    return iBackgroundBrightmut * ShiftSkyColor(Backcolor.rgb, Shift);
 }
 // =============================================================================
 // SECTION 4: 广相计算。Y为自旋方向，ins/outgoing方向笛卡尔形式kerrscild系。+++-。
