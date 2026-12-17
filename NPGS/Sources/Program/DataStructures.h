@@ -120,6 +120,7 @@ struct FBlackHoleArgs
     float DiskShiftMax = 16.0f;
     float SignedHorizonHalfGapRs;
     float DiskFrequencyShiftExponent = 1.0f;
+    int   HAlphaShift = 0;
 };
 
 struct FMatrices
@@ -223,7 +224,8 @@ static_assert(offsetof(FBlackHoleArgs, BlendWeight) == 380);
 static_assert(offsetof(FBlackHoleArgs, DiskShiftMax) == 384);
 static_assert(offsetof(FBlackHoleArgs, SignedHorizonHalfGapRs) == 388);
 static_assert(offsetof(FBlackHoleArgs, DiskFrequencyShiftExponent) == 392);
-static_assert(sizeof(FBlackHoleArgs) == 396);
+static_assert(offsetof(FBlackHoleArgs, HAlphaShift) == 396);
+static_assert(sizeof(FBlackHoleArgs) == 400);
 static_assert(offsetof(FMatrices, View) == 0);
 static_assert(offsetof(FMatrices, Projection) == 64);
 static_assert(offsetof(FMatrices, LightSpaceMatrix) == 128);

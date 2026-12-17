@@ -33,6 +33,7 @@
     "grid": false, "enable_heat_haze": false, "heat_haze": 0,
     "enable_shadow_culling": false, "polarization": false, "polarization_angle": 0,
     "background_brightness": 1, "background_shift_max": 1.5,
-    "photon_ring_boost": 0, "photon_ring_color_temp_boost": 0, "boost_rotation": 0
+    "photon_ring_boost": 0, "photon_ring_color_temp_boost": 0, "boost_rotation": 0,
+    "h_alpha_shift": false
   }
 }

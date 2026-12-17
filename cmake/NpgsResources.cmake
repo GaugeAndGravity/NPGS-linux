@@ -46,6 +46,17 @@ list(APPEND _resource_outputs "${NPGS_RESOURCE_DIR}/${_sky_lut}")
 string(APPEND _manifest "Assets/${_sky_lut}\n")
 install(FILES "${NPGS_RESOURCE_DIR}/${_sky_lut}"
     DESTINATION "${NPGS_INSTALL_RESOURCE_SUBDIR}/Textures" COMPONENT Resources)
+set(_halpha_lut "Textures/HAlphaLut.rgba16f")
+add_custom_command(OUTPUT "${NPGS_RESOURCE_DIR}/${_halpha_lut}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${NPGS_RESOURCE_DIR}/Textures"
+    COMMAND "${Python3_EXECUTABLE}" -B "${_sky_lut_tool_dir}/generate_halpha.py" "${NPGS_RESOURCE_DIR}/${_halpha_lut}"
+    DEPENDS "${_sky_lut_tool_dir}/generate_halpha.py" "${_sky_lut_tool_dir}/generate.py" ${_blackbody_spectrum_inputs}
+    COMMENT "Bake the shifted H-alpha line LUT"
+    VERBATIM)
+list(APPEND _resource_outputs "${NPGS_RESOURCE_DIR}/${_halpha_lut}")
+string(APPEND _manifest "Assets/${_halpha_lut}\n")
+install(FILES "${NPGS_RESOURCE_DIR}/${_halpha_lut}"
+    DESTINATION "${NPGS_INSTALL_RESOURCE_SUBDIR}/Textures" COMPONENT Resources)
 set(_blackbody_color "Textures/BlackbodyColor.rgba16f")
 set(_blackbody_luminance "Textures/BlackbodyLuminance.r32f")
 set(_blackbody_tool "${_blackbody_tool_dir}/generate.py")

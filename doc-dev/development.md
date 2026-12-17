@@ -90,6 +90,12 @@ share/npgs/Assets/
 
 X、Y 轴分别在 $u\in[0.12,0.46]$ 、 $v\in[0.10,0.38]$ 内等距取点；Z 轴映射带符号的 $\log_2 g$ 。默认 $g\in[1/1.5,1.5]$ 在 $\log_2 g$ 上等距，外侧各有 8 层，按 $|\log_2 g|$ 的等比序列延伸至 $2^{-14}$ 和 $2^{14}$ 。着色器的 [`ShiftSkyColor`](../NPGS/Sources/Engine/Shaders/BlackHole_common.glsl) 将坐标映射到体素中心并在边缘夹取，只做一次三线性采样。采样后的 RGB 重新归一到 $Y=1$ ，使零增益体素不会稀释插值色度；输出乘一次解码后的 $G$ 和输入 $Y$ 。背景亮度控件保留原有标度，频移上限仍由 `BackShiftMax` 控制。维护时需同步生成器、[应用端 `SkyFrequencyLut` 的纹理尺寸和采样器](../NPGS/Sources/Program/Application.cpp)以及着色器坐标映射；加载器仅能据文件长度核对体素数和大小。
 
+HDR 天空盒的 RGB 是总场景线性 RGB，A 是同一亮度标尺下的 Hα 绝对 CIE $Y$。PQ 解码在上传和生成 mip 前完成；线性过滤会累加各 texel 的 Hα 亮度。开启频移时，从同一次 cubemap 采样得到总亮度 $Y$ 和 Hα 亮度 $Y_{\mathrm{H}\alpha}$。恒星分支把原 LUT 的结果乘以 $1-Y_{\mathrm{H}\alpha}/Y$；谱线分支把单位亮度的谱线 LUT 结果直接乘以 $Y_{\mathrm{H}\alpha}$。无 Hα 时跳过谱线 LUT；Hα 亮度达到总亮度时只走谱线路径，并以总亮度为限，吸收各通道独立量化造成的超量。关闭开关时直接运行原 LUT。
+
+[`Textures/HAlphaLut.rgba16f` 的生成器](../NPGS/Tools/SkyFrequencyLut/generate_halpha.py)使用同一张真空波长 CIE 表。以 $\lambda_0=656.46\,\mathrm{nm}$ 为线心，取观测波长 $\lambda=\lambda_0/g$；单色近似下，积分谱线强度随 $g^4$ 变化，可见亮度增益为 $g^4\,\overline y(\lambda)/\overline y(\lambda_0)$。生成时把负 RGB 通道裁零、色度归一到 $Y=1$，再乘上增益。成品为从 359 到 831 nm 等距取样的 1024 项小端 RGBA16F，A 为零；端点在 CIE 表外，响应为零。运行时只需一次一维线性采样，表外落在零值端点。
+
+1024 项占 8 KiB，在亮度增益达到峰值 1% 的区间内，抽样相对误差低于 0.2%。复核方法：在 359–831 nm 上等距取 50,001 点，以 CIE 表逐段线性插值得到参考增益；对量化后的 LUT 做理想线性插值，将 RGB 转成 $Y$ 后比较。该误差不含 GPU 纹理插值误差。
+
 ### 黑体 LUT
 
 [`Tools/BlackbodyLut/generate.py`](../NPGS/Tools/BlackbodyLut/generate.py) 使用来自 [GR-raytracing](https://gitea.phy-yingjie.wang/wyj/GR-raytracing) 的[真空波长版 CIE 1931 2° 表](../NPGS/Tools/BlackbodyLut/CIE_xyz_1931_2deg_vacuum.csv)积分普朗克谱。本仓库的 CSV 原样取自上游提交 [`d39e233ec0340e423d3c682d1dfdb4b05600fb0b`](https://gitea.phy-yingjie.wang/wyj/GR-raytracing/commit/d39e233ec0340e423d3c682d1dfdb4b05600fb0b) 的 `assets/CIE_xyz_1931_2deg_vacuum.csv`（SHA-256 `d82184a7154db23c8272ffadf6ab897bf87aeacd978efd2f0cb2e76529d70fa2`）。该表用 Ciddor 标准干空气折射率将原表的波长节点换算为真空波长，XYZ 色匹配函数值保持不变。生成器在每个非等宽真空波长区间内线性插值色匹配函数，用两点 Gauss–Legendre 求积，权重包含区间宽度。构建直接读取仓库内的 CSV。

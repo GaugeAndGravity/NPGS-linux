@@ -99,6 +99,7 @@ layout(set = 0, binding = 1) uniform BlackHoleArgs
     float iDiskShiftMax;                  //吸积盘频移系数 g 上限
     float iSignedHorizonHalfGapRs;        // CPU: ±sqrt(|M²-a²-Q²|) in Rs; negative for naked singularities
     float iDiskFrequencyShiftExponent;    //体积盘频移系数 g 的观感指数，1 为物理值
+    int   iHAlphaShift;                   //Hα 谱线开关，0 关闭
 };
 
 layout(set = 1, binding = 0) uniform texture2D iHistoryTex;
@@ -114,6 +115,7 @@ layout(set = 1, binding = 9) uniform sampler2D iImageTexture;
 layout(set = 1, binding = 10) uniform sampler3D iSkyFrequencyLut;
 layout(set = 1, binding = 11) uniform sampler1D iBlackbodyColorLut;
 layout(set = 1, binding = 12) uniform sampler1D iBlackbodyLuminanceLut;
+layout(set = 1, binding = 13) uniform sampler1D iHAlphaLut;
 // =============================================================================
 // SECTION 2: 基础工具函数 (噪声、插值、随机)
 // =============================================================================
@@ -332,6 +334,20 @@ vec3 ShiftSkyColor(vec3 LinearRgb, float Shift)
     return (Shifted.rgb / ColorY) * (XYZ.y * Gain);
 }
 
+// Match Tools/SkyFrequencyLut/generate_halpha.py. The sampler clamps at the
+// zero-valued 359 nm and 831 nm endpoint texels.
+vec3 ShiftHAlphaColor(float LineLuminance, float Shift)
+{
+    const float RestWavelength = 656.46;
+    const float MinWavelength = 359.0;
+    const float MaxWavelength = 831.0;
+    const float LutSize = 1024.0;
+    float Wavelength = RestWavelength / Shift;
+    float Index = (Wavelength - MinWavelength) / (MaxWavelength - MinWavelength) * (LutSize - 1.0);
+    vec3 Line = textureLod(iHAlphaLut, (Index + 0.5) / LutSize, 0.0).rgb;
+    return Line * LineLuminance;
+}
+
 //                                                                    立体角比            入射立体角
 vec3 SampleBackground(vec3 Dir, vec3 DirDx, vec3 DirDy, float Shift, float Status,
                       float Magnification, float ScreenSolidAngle)
@@ -383,10 +399,17 @@ vec3 SampleBackground(vec3 Dir, vec3 DirDx, vec3 DirDy, float Shift, float Statu
     float StarMultiplier = min(Magnification, MaxMagnification);
     
     // 5. 应用乘数：背景由于其本身就是密铺的，保持 1.0；点光源应用计算出的乘数。
-    if (gl_FragCoord.y/ iResolution.y>0.5&&iDEBUG==6) Backcolor.rgb *= Magnification;//mix(1.0, StarMultiplier, PointSourceMask);
+    if (gl_FragCoord.y/ iResolution.y>0.5&&iDEBUG==6) Backcolor *= Magnification;//mix(1.0, StarMultiplier, PointSourceMask);
     // =================================================================
 
-    return iBackgroundBrightmut * ShiftSkyColor(Backcolor.rgb, Shift);
+    if (iHAlphaShift == 0 || Backcolor.a == 0.0)
+        return iBackgroundBrightmut * ShiftSkyColor(Backcolor.rgb, Shift);
+
+    float TotalY = dot(Backcolor.rgb, kLinearRgbLuma);
+    vec3 HAlpha = ShiftHAlphaColor(min(Backcolor.a, TotalY), Shift);
+    if (Backcolor.a >= TotalY)
+        return iBackgroundBrightmut * HAlpha;
+    return iBackgroundBrightmut * (HAlpha + ShiftSkyColor(Backcolor.rgb, Shift) * (1.0 - Backcolor.a / TotalY));
 }
 // =============================================================================
 // SECTION 4: 广相计算。Y为自旋方向，ins/outgoing方向笛卡尔形式kerrscild系。+++-。

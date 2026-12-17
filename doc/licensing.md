@@ -18,6 +18,10 @@ CMake 下载固定源码依赖时，将可用的上游许可说明安装到 `<pr
 | MIST 恒星参数等科研数据 | 核对数据发布条款与引用要求 |
 | 第三方模型 | 按原作者授权选用 |
 
+### 默认 HDR 天空盒
+
+参见与六张面图同目录的[来源与许可说明](../NPGS/Assets/Textures/Universe0Skybox/LICENSE.md)。
+
 ### CIE 1931 真空波长表
 
 原始数据：国际照明委员会（CIE），2019，[*Colour-matching functions of CIE 1931 standard colorimetric observer*](https://doi.org/10.25039/CIE.DS.xvudnb9b)。[CIE 官方元数据](https://files.cie.co.at/Publications-datasets/CIE_xyz_1931_2deg.csv_metadata.json)注明原始数据采用 [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)。

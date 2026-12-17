@@ -1472,11 +1472,15 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
     constexpr auto SkyboxPng16Transfer = Art::FTextureCube::EPng16Transfer::kPq;
     constexpr auto ColorLutFormat = vk::Format::eR16G16B16A16Sfloat;
     RequireOptimalFormatFeatures(ColorLutFormat, physicalDevice.getFormatProperties(ColorLutFormat),
-                                 LutFeatures | LinearFilterFeature, "Sky frequency and blackbody color LUTs");
+                                 LutFeatures | LinearFilterFeature, "Sky frequency, H-alpha and blackbody color LUTs");
     // See Tools/SkyFrequencyLut/generate.py for the raw RGBA16F layout.
     AssetManager->AddAsset<Art::FRawTexture>(
         "SkyFrequencyLut", TextureAllocationCreateInfo, "SkyFrequencyLut.rgba16f",
         vk::Extent3D(128, 128, 65), ColorLutFormat);
+    constexpr std::uint32_t HAlphaLutSize = 1024;
+    AssetManager->AddAsset<Art::FRawTexture>(
+        "HAlphaLut", TextureAllocationCreateInfo, "HAlphaLut.rgba16f",
+        HAlphaLutSize, ColorLutFormat);
     constexpr std::uint32_t BlackbodyLutSize = 256; // Tools/BlackbodyLut/generate.py
     AssetManager->AddAsset<Art::FRawTexture>(
         "BlackbodyColor", TextureAllocationCreateInfo, "BlackbodyColor.rgba16f",
@@ -1562,6 +1566,7 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
         }
     }
     auto* SkyFrequencyLut = AssetManager->GetAsset<Art::FRawTexture>("SkyFrequencyLut");
+    auto* HAlphaLut = AssetManager->GetAsset<Art::FRawTexture>("HAlphaLut");
     auto* BlackbodyColor = AssetManager->GetAsset<Art::FRawTexture>("BlackbodyColor");
     auto* BlackbodyLuminance = AssetManager->GetAsset<Art::FRawTexture>("BlackbodyLuminance");
     auto* Background0 = AssetManager->GetAsset<Art::FTextureCube>("Background0");
@@ -1594,7 +1599,7 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
                     "iCamDataCoordisOutgoing","DEBUG","Prepass","Whitehole","InWhichUniverse","Grid","EnableHeatHaze","EnableShadowCulling", "ObserverMode","Polarization","UseImageDisk",
                     "Quality","UniverseSign",
                      "BlackHoleTime","BlackHoleMassSol", "Spin","Q2", "Mu", "AccretionRate","BackShiftMax","DensestarsurfaceR","DensestarBlackbodyIntensityExponent","DensestarRedShiftColorExponent","DensestarRedShiftIntensityExponent","DensestarBrightmut","InterRadiusRs", "OuterRadiusRs","ThinRs","Hopper", "Brightmut","Darkmut","Reddening","Saturation"
-                      , "BlackbodyIntensityExponent","RedShiftColorExponent","RedShiftIntensityExponent","ImageRotationSpeed","PolarizationAngle","HeatHaze","BackgroundBrightmut","PhotonRingBoost","PhotonRingColorTempBoost","BoostRot","JetRedShiftIntensityExponent","JetBrightmut","JetSaturation","JetShiftMax","BlendWeight","DiskShiftMax","SignedHorizonHalfGapRs","DiskFrequencyShiftExponent"},
+                      , "BlackbodyIntensityExponent","RedShiftColorExponent","RedShiftIntensityExponent","ImageRotationSpeed","PolarizationAngle","HeatHaze","BackgroundBrightmut","PhotonRingBoost","PhotonRingColorTempBoost","BoostRot","JetRedShiftIntensityExponent","JetBrightmut","JetSaturation","JetShiftMax","BlendWeight","DiskShiftMax","SignedHorizonHalfGapRs","DiskFrequencyShiftExponent","HAlphaShift"},
         .Set = 0,
         .Binding = 1,
         .Usage = vk::DescriptorType::eUniformBuffer
@@ -1726,6 +1731,10 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
         ImageInfos.clear();
         ImageInfos.push_back(SkyFrequencyLut->CreateDescriptorImageInfo(SkyFrequencySampler));
         CompositeShader->WriteSharedDescriptors(1, 10, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
+
+        ImageInfos.clear();
+        ImageInfos.push_back(HAlphaLut->CreateDescriptorImageInfo(SkyFrequencySampler));
+        CompositeShader->WriteSharedDescriptors(1, 13, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
 
         ImageInfos.clear();
         vk::DescriptorImageInfo DistortionImageInfo(*PointSampler, *DistortionAttachment->GetImageView(), vk::ImageLayout::eShaderReadOnlyOptimal);
@@ -3884,6 +3893,7 @@ void FApplication::DumpArgsToJson(const std::string& filepath)
     DUMP_B(RedShiftIntensityExponent);
     DUMP_B(DiskShiftMax);
     DUMP_B(DiskFrequencyShiftExponent);
+    DUMP_B(HAlphaShift);
     DUMP_B(HeatHaze);
     DUMP_B(BackgroundBrightmut);
     DUMP_B(PhotonRingBoost);

@@ -50,13 +50,15 @@ protected:
 
     void CreateTextureInternal(Graphics::FStagingBuffer* StagingBuffer, vk::Format InitialFormat, vk::Format FinalFormat,
                                vk::ImageType ImageType, vk::ImageViewType ImageViewType, vk::Extent3D Extent,
-                               vk::ImageCreateFlags Flags, std::uint32_t ArrayLayers, bool bGenerateMipmaps);
+                               vk::ImageCreateFlags Flags, std::uint32_t ArrayLayers, bool bGenerateMipmaps,
+                               vk::ComponentMapping Components = vk::ComponentMapping());
 
     void CreateImageMemory(vk::ImageType ImageType, vk::Format Format, vk::Extent3D Extent, std::uint32_t MipLevels,
                            std::uint32_t ArrayLayers, vk::ImageCreateFlags Flags = {});
 
     void CreateImageView(vk::ImageViewType ImageViewType, vk::Format Format, std::uint32_t MipLevels,
-                         std::uint32_t ArrayLayers, vk::ImageViewCreateFlags Flags = {});
+                         std::uint32_t ArrayLayers, vk::ImageViewCreateFlags Flags = {},
+                         vk::ComponentMapping Components = vk::ComponentMapping());
 
     void CopyBlitGenerateTexture(vk::Buffer SrcBuffer, vk::Extent3D Extent, std::uint32_t MipLevels, std::uint32_t ArrayLayers,
                                  vk::Filter Filter, vk::Image DstImageSrcBlit, vk::Image DstImageDstBlit);
@@ -123,7 +125,13 @@ public:
     using Base = FTextureBase;
     using Base::Base;
 
-    enum class EPng16Transfer { kDefault, kPq };
+    enum class EPng16Transfer
+    {
+        kDefault,
+        // kPq: RGB16/RGBA16 PNG faces store PQ-encoded RGB; RGBA16 alpha is H-alpha CIE Y absolute luminance
+        // on the same PQ scale as RGB, and RGB16 alpha becomes 0. SDR faces expose alpha as 0.
+        kPq
+    };
 
     FTextureCube(const std::string& Filename, vk::Format InitialFormat, vk::Format FinalFormat,
                  vk::ImageCreateFlags Flags = {}, bool bGenerateMipmaps = true, bool bFlipVertically = true);
@@ -159,7 +167,7 @@ private:
 
     void CreateCubemap(const std::array<std::string, 6>& Filenames, vk::Format InitialFormat, vk::Format FinalFormat,
                        vk::ImageCreateFlags Flags, bool bGenerateMipmaps, bool bFlipVertically, EPng16Transfer Png16Transfer);
-    static FImageData LoadPqPng(const std::string& Filename, bool bFlipVertically);
+    static FImageData LoadPqPng(const std::string& Filename, bool bFlipVertically, bool bHasAlpha);
 
     void CreateCubemap(const std::byte* Sources, vk::Extent2D Extent, vk::Format InitialFormat,
                        vk::Format FinalFormat, vk::ImageCreateFlags Flags, bool bGenerateMipmaps);

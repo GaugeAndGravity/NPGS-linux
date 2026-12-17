@@ -55,6 +55,10 @@
         "scroll_step": {
           "en": "Scroll step (%)",
           "zh": "滚轮调整幅度 (%)"
+        },
+        "h_alpha_shift": {
+          "en": "Hα Shift",
+          "zh": "Hα 频移"
         }
       },
       "manage": {

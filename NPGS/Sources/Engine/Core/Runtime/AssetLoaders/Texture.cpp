@@ -25,16 +25,26 @@ _ASSET_BEGIN
 
 namespace
 {
-    bool IsRgb16Png(const std::string& Filename)
+    enum class EPng16Kind { kNone, kRgb, kRgba };
+
+    EPng16Kind DetectPng16(const std::string& Filename)
     {
         constexpr std::array<unsigned char, 16> PngIhdrPrefix{
             137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 'I', 'H', 'D', 'R'
         };
         std::array<unsigned char, 26> Header{};
         std::ifstream File(Filename, std::ios::binary);
-        return File.read(reinterpret_cast<char*>(Header.data()), Header.size()) &&
-               std::equal(PngIhdrPrefix.begin(), PngIhdrPrefix.end(), Header.begin()) &&
-               Header[24] == 16 && Header[25] == 2; // IHDR bit depth and truecolor type
+        if (!File.read(reinterpret_cast<char*>(Header.data()), Header.size()) ||
+            !std::equal(PngIhdrPrefix.begin(), PngIhdrPrefix.end(), Header.begin()) ||
+            Header[24] != 16)
+        {
+            return EPng16Kind::kNone;
+        }
+        if (Header[25] == 2)
+            return EPng16Kind::kRgb;
+        if (Header[25] == 6)
+            return EPng16Kind::kRgba;
+        return EPng16Kind::kNone;
     }
 
     const auto& PqToLinearHalf()
@@ -475,12 +485,13 @@ FTextureBase::FImageData FTextureBase::LoadImage(const auto* Source, std::size_t
 
 void FTextureBase::CreateTextureInternal(Graphics::FStagingBuffer* StagingBuffer, vk::Format InitialFormat, vk::Format FinalFormat,
                                          vk::ImageType ImageType, vk::ImageViewType ImageViewType, vk::Extent3D Extent,
-                                         vk::ImageCreateFlags Flags, std::uint32_t ArrayLayers, bool bGenerateMipmaps)
+                                         vk::ImageCreateFlags Flags, std::uint32_t ArrayLayers, bool bGenerateMipmaps,
+                                         vk::ComponentMapping Components)
 {
 
     std::uint32_t MipLevels = bGenerateMipmaps ? CalculateMipLevels(Extent) : 1;
     CreateImageMemory(ImageType, InitialFormat, Extent, MipLevels, ArrayLayers, Flags);
-    CreateImageView(ImageViewType, FinalFormat, MipLevels, ArrayLayers);
+    CreateImageView(ImageViewType, FinalFormat, MipLevels, ArrayLayers, {}, Components);
 
     if (InitialFormat == FinalFormat)
     {
@@ -523,7 +534,7 @@ void FTextureBase::CreateTextureInternal(Graphics::FStagingBuffer* StagingBuffer
                                     *ConversionImage->GetResource(), *ConversionImage->GetResource());
 
             CreateImageMemory(ImageType, FinalFormat, Extent, MipLevels, ArrayLayers, Flags);
-            CreateImageView(ImageViewType, FinalFormat, MipLevels, ArrayLayers);
+            CreateImageView(ImageViewType, FinalFormat, MipLevels, ArrayLayers, {}, Components);
 
             auto* VulkanContext = Graphics::FVulkanContext::GetClassInstance();
             auto& CommandBuffer = VulkanContext->GetTransferCommandBuffer();
@@ -659,12 +670,12 @@ void FTextureBase::CreateImageMemory(vk::ImageType ImageType, vk::Format Format,
 }
 
 void FTextureBase::CreateImageView(vk::ImageViewType ImageViewType, vk::Format Format, std::uint32_t MipLevels,
-                                   std::uint32_t ArrayLayers, vk::ImageViewCreateFlags Flags)
+                                   std::uint32_t ArrayLayers, vk::ImageViewCreateFlags Flags, vk::ComponentMapping Components)
 {
     vk::ImageSubresourceRange ImageSubresourceRange(vk::ImageAspectFlagBits::eColor, 0, MipLevels, 0, ArrayLayers);
 
     _ImageView = std::make_unique<Graphics::FVulkanImageView>(_ImageMemory->GetResource(), ImageViewType, Format,
-                                                              vk::ComponentMapping(), ImageSubresourceRange, Flags);
+                                                              Components, ImageSubresourceRange, Flags);
 
 }
 
@@ -1017,7 +1028,7 @@ void FTextureCube::CreateCubemap(const std::string& Filename, vk::Format Initial
     _StagingBufferPool->ReleaseBuffer(StagingBuffer);
 }
 
-FTextureBase::FImageData FTextureCube::LoadPqPng(const std::string& Filename, bool bFlipVertically)
+FTextureBase::FImageData FTextureCube::LoadPqPng(const std::string& Filename, bool bFlipVertically, bool bHasAlpha)
 {
     int Width = 0;
     int Height = 0;
@@ -1028,7 +1039,6 @@ FTextureBase::FImageData FTextureCube::LoadPqPng(const std::string& Filename, bo
         throw std::runtime_error("Failed to load PQ cubemap face: " + Filename);
 
     const auto& LinearHalf = PqToLinearHalf();
-    const auto Opaque = glm::packHalf1x16(1.0f);
     const std::size_t ComponentCount = std::size_t(Width) * Height * STBI_rgb_alpha;
     auto* Samples = Pixels.get();
     for (std::size_t i = 0; i < ComponentCount; i += STBI_rgb_alpha)
@@ -1036,7 +1046,7 @@ FTextureBase::FImageData FTextureCube::LoadPqPng(const std::string& Filename, bo
         Samples[i]     = LinearHalf[Samples[i]];
         Samples[i + 1] = LinearHalf[Samples[i + 1]];
         Samples[i + 2] = LinearHalf[Samples[i + 2]];
-        Samples[i + 3] = Samples[i + 3] == 0 ? 0 : Opaque; // RGB PNG may have a tRNS color key.
+        Samples[i + 3] = bHasAlpha ? LinearHalf[Samples[i + 3]] : 0;
     }
 
     FImageData ImageData;
@@ -1050,11 +1060,18 @@ void FTextureCube::CreateCubemap(const std::array<std::string, 6>& Filenames, vk
                                  vk::Format FinalFormat, vk::ImageCreateFlags Flags, bool bGenerateMipmaps,
                                  bool bFlipVertically, EPng16Transfer Png16Transfer)
 {
-    const bool bDecodePq = Png16Transfer == EPng16Transfer::kPq && IsRgb16Png(Filenames.front());
-    if (Png16Transfer == EPng16Transfer::kPq &&
-        std::any_of(Filenames.begin() + 1, Filenames.end(), [bDecodePq](const auto& Path) { return IsRgb16Png(Path) != bDecodePq; }))
+    std::array<EPng16Kind, 6> FaceKinds{};
+    bool bDecodePq = false;
+    if (Png16Transfer == EPng16Transfer::kPq)
     {
-        throw std::runtime_error("PQ cubemaps require six RGB16 PNG faces: " + Filenames.front());
+        for (std::size_t i = 0; i < Filenames.size(); ++i)
+            FaceKinds[i] = DetectPng16(Filenames[i]);
+        bDecodePq = FaceKinds.front() != EPng16Kind::kNone;
+        if (std::any_of(FaceKinds.begin() + 1, FaceKinds.end(),
+                        [bDecodePq](EPng16Kind Kind) { return (Kind != EPng16Kind::kNone) != bDecodePq; }))
+        {
+            throw std::runtime_error("Cubemap faces must all be PQ RGB16/RGBA16 PNGs or all be SDR: " + Filenames.front());
+        }
     }
     if (bDecodePq)
     {
@@ -1068,11 +1085,13 @@ void FTextureCube::CreateCubemap(const std::array<std::string, 6>& Filenames, vk
             throw std::runtime_error("GPU lacks RGBA16F format features required for PQ cubemap: " + Filenames.front());
     }
 
-    const auto LoadFace = [&](const std::string& Path)
+    const auto LoadFace = [&](std::size_t FaceIndex)
     {
-        return bDecodePq ? LoadPqPng(Path, bFlipVertically) : LoadImage(Path.c_str(), 0, InitialFormat, bFlipVertically);
+        const auto& Path = Filenames[FaceIndex];
+        return bDecodePq ? LoadPqPng(Path, bFlipVertically, FaceKinds[FaceIndex] == EPng16Kind::kRgba)
+                         : LoadImage(Path.c_str(), 0, InitialFormat, bFlipVertically);
     };
-    auto FirstFace = LoadFace(Filenames.front());
+    auto FirstFace = LoadFace(0);
     const auto Extent = FirstFace.Extent;
     if (Extent.width == 0 || Extent.width != Extent.height || Extent.depth != 1)
         throw std::runtime_error("Cubemap faces must be nonempty square images: " + Filenames.front());
@@ -1084,18 +1103,23 @@ void FTextureCube::CreateCubemap(const std::array<std::string, 6>& Filenames, vk
     CubemapData.reserve(FaceSize * Filenames.size());
     for (std::size_t i = 1; i < Filenames.size(); ++i)
     {
-        auto Face = LoadFace(Filenames[i]);
+        auto Face = LoadFace(i);
         if (Face.Extent != Extent || Face.Data.size() != FaceSize)
             throw std::runtime_error("Invalid cubemap face dimensions or data size: " + Filenames[i]);
         CubemapData.insert(CubemapData.end(), Face.Data.begin(), Face.Data.end());
     }
 
+    // Only kPq defines alpha semantics: PQ RGBA16 keeps its decoded alpha channel, while SDR faces expose 0.
+    const auto ViewComponents = Png16Transfer == EPng16Transfer::kPq && !bDecodePq
+        ? vk::ComponentMapping(vk::ComponentSwizzle::eIdentity, vk::ComponentSwizzle::eIdentity,
+                               vk::ComponentSwizzle::eIdentity, vk::ComponentSwizzle::eZero)
+        : vk::ComponentMapping();
     const auto CubeFlags = Flags | vk::ImageCreateFlagBits::eCubeCompatible;
     const auto Upload = [&](Graphics::FStagingBuffer& StagingBuffer)
     {
         StagingBuffer.SubmitBufferData(0, 0, CubemapData.size(), CubemapData.data());
         CreateTextureInternal(&StagingBuffer, InitialFormat, FinalFormat, vk::ImageType::e2D, vk::ImageViewType::eCube,
-                              Extent, CubeFlags, Filenames.size(), bGenerateMipmaps);
+                              Extent, CubeFlags, Filenames.size(), bGenerateMipmaps, ViewComponents);
     };
 
     if (bDecodePq)
