@@ -149,7 +149,6 @@ void GameScreen::OnEnter()
         menu->AddThrottle("Mu", &BlackHoleArgs.Mu);
         menu->AddThrottle("AccretionRate", &BlackHoleArgs.AccretionRate);
         menu->AddLinear("BackShiftMax", &BlackHoleArgs.BackShiftMax,1.0f,10000.0f);
-        menu->AddLinear("i18ntext.ui.controls.h_alpha_shift", &BlackHoleArgs.HAlphaShift, 0, 1);
 
         menu->AddThrottle("DensestarsurfaceR", &BlackHoleArgs.DensestarsurfaceR);
         menu->AddThrottle("DensestarBlackbodyIntensityExponent", &BlackHoleArgs.DensestarBlackbodyIntensityExponent);

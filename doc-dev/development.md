@@ -90,7 +90,7 @@ share/npgs/Assets/
 
 X、Y 轴分别在 $u\in[0.12,0.46]$ 、 $v\in[0.10,0.38]$ 内等距取点；Z 轴映射带符号的 $\log_2 g$ 。默认 $g\in[1/1.5,1.5]$ 在 $\log_2 g$ 上等距，外侧各有 8 层，按 $|\log_2 g|$ 的等比序列延伸至 $2^{-14}$ 和 $2^{14}$ 。着色器的 [`ShiftSkyColor`](../NPGS/Sources/Engine/Shaders/BlackHole_common.glsl) 将坐标映射到体素中心并在边缘夹取，只做一次三线性采样。采样后的 RGB 重新归一到 $Y=1$ ，使零增益体素不会稀释插值色度；输出乘一次解码后的 $G$ 和输入 $Y$ 。背景亮度控件保留原有标度，频移上限仍由 `BackShiftMax` 控制。维护时需同步生成器、[应用端 `SkyFrequencyLut` 的纹理尺寸和采样器](../NPGS/Sources/Program/Application.cpp)以及着色器坐标映射；加载器仅能据文件长度核对体素数和大小。
 
-HDR 天空盒的 RGB 是总场景线性 RGB，A 是同一亮度标尺下的 Hα 绝对 CIE $Y$。PQ 解码在上传和生成 mip 前完成；线性过滤会累加各 texel 的 Hα 亮度。开启频移时，从同一次 cubemap 采样得到总亮度 $Y$ 和 Hα 亮度 $Y_{\mathrm{H}\alpha}$。恒星分支把原 LUT 的结果乘以 $1-Y_{\mathrm{H}\alpha}/Y$；谱线分支把单位亮度的谱线 LUT 结果直接乘以 $Y_{\mathrm{H}\alpha}$。无 Hα 时跳过谱线 LUT；Hα 亮度达到总亮度时只走谱线路径，并以总亮度为限，吸收各通道独立量化造成的超量。关闭开关时直接运行原 LUT。
+HDR 天空盒的 RGB 只含恒星，A 是同一亮度标尺下的 Hα 绝对 CIE $Y$。PQ 解码在上传和生成 mip 前完成，纹理过滤对两路亮度分别加权插值。着色器将采样后的 RGB 送入原 LUT，并把单位亮度的谱线 LUT 结果乘以采样后的 A，再将两路结果相加。A 为零时跳过谱线 LUT；谱线移出可见波段后，只有恒星的频移结果。
 
 [`Textures/HAlphaLut.rgba16f` 的生成器](../NPGS/Tools/SkyFrequencyLut/generate_halpha.py)使用同一张真空波长 CIE 表。以 $\lambda_0=656.46\,\mathrm{nm}$ 为线心，取观测波长 $\lambda=\lambda_0/g$；单色近似下，积分谱线强度随 $g^4$ 变化，可见亮度增益为 $g^4\,\overline y(\lambda)/\overline y(\lambda_0)$。生成时把负 RGB 通道裁零、色度归一到 $Y=1$，再乘上增益。成品为从 359 到 831 nm 等距取样的 1024 项小端 RGBA16F，A 为零；端点在 CIE 表外，响应为零。运行时只需一次一维线性采样，表外落在零值端点。
 

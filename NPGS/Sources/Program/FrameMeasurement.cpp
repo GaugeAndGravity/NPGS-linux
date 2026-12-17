@@ -57,7 +57,6 @@ void SetBlackHoleDefaults(FBlackHoleArgs& Args)
     Args.JetBrightmut = 1.0f;
     Args.JetSaturation = 0.0f;
     Args.JetShiftMax = 3.0f;
-    Args.HAlphaShift = 0;
 }
 
 namespace
@@ -147,8 +146,7 @@ constexpr FFlags RenderFlags{
     {"prepass", &FBlackHoleArgs::Prepass}, {"grid", &FBlackHoleArgs::Grid},
     {"enable_heat_haze", &FBlackHoleArgs::EnableHeatHaze},
     {"enable_shadow_culling", &FBlackHoleArgs::EnableShadowCulling},
-    {"polarization", &FBlackHoleArgs::Polarization},
-    {"h_alpha_shift", &FBlackHoleArgs::HAlphaShift}
+    {"polarization", &FBlackHoleArgs::Polarization}
 };
 
 void ReadParameters(const FJson& Object, FBlackHoleArgs& Args, FNumbers Numbers, FFlags Flags,

@@ -99,7 +99,6 @@ layout(set = 0, binding = 1) uniform BlackHoleArgs
     float iDiskShiftMax;                  //吸积盘频移系数 g 上限
     float iSignedHorizonHalfGapRs;        // CPU: ±sqrt(|M²-a²-Q²|) in Rs; negative for naked singularities
     float iDiskFrequencyShiftExponent;    //体积盘频移系数 g 的观感指数，1 为物理值
-    int   iHAlphaShift;                   //Hα 谱线开关，0 关闭
 };
 
 layout(set = 1, binding = 0) uniform texture2D iHistoryTex;
@@ -402,14 +401,10 @@ vec3 SampleBackground(vec3 Dir, vec3 DirDx, vec3 DirDy, float Shift, float Statu
     if (gl_FragCoord.y/ iResolution.y>0.5&&iDEBUG==6) Backcolor *= Magnification;//mix(1.0, StarMultiplier, PointSourceMask);
     // =================================================================
 
-    if (iHAlphaShift == 0 || Backcolor.a == 0.0)
-        return iBackgroundBrightmut * ShiftSkyColor(Backcolor.rgb, Shift);
-
-    float TotalY = dot(Backcolor.rgb, kLinearRgbLuma);
-    vec3 HAlpha = ShiftHAlphaColor(min(Backcolor.a, TotalY), Shift);
-    if (Backcolor.a >= TotalY)
-        return iBackgroundBrightmut * HAlpha;
-    return iBackgroundBrightmut * (HAlpha + ShiftSkyColor(Backcolor.rgb, Shift) * (1.0 - Backcolor.a / TotalY));
+    vec3 Color = ShiftSkyColor(Backcolor.rgb, Shift);
+    if (Backcolor.a != 0.0)
+        Color += ShiftHAlphaColor(Backcolor.a, Shift);
+    return iBackgroundBrightmut * Color;
 }
 // =============================================================================
 // SECTION 4: 广相计算。Y为自旋方向，ins/outgoing方向笛卡尔形式kerrscild系。+++-。

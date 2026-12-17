@@ -59,7 +59,7 @@ LC_ALL=zh_CN.UTF-8 LANGUAGE= ./build/release/bin/npgs
 
 ## 天空盒频移
 
-参数界面的 **Hα 频移** 用整数滑条控制：`0`（默认）对整个天空盒沿用原频移表；`1` 按 Hα 的亮度贡献混合原频移表与 Hα 谱线频移的结果。测量场景中的 `render.h_alpha_shift` 使用布尔值 `false` 或 `true`。
+程序分别对天空盒的恒星和 Hα 谱线计算频移，再将两路相加。Hα 移出可见波段时不贡献亮度。
 
 ## 键鼠操作
 
@@ -127,9 +127,7 @@ NPGS_ASSET_DIR="$HOME/.local/share/npgs/Assets" ./build/release/bin/npgs
 
 默认背景 `Textures/Universe0Skybox/` 使用含 2MASS 和 Hα 巡天数据的 HDR 面图，详见[数据来源与授权](licensing.md#默认-hdr-天空盒)。升级已有资源目录时，整目录替换旧天空盒，避免同一面同时存在 JPEG 和 PNG。
 
-替换天空盒时，每个目录须提供同尺寸的六张正方形面图：`PosX`、`NegX`、`PosY`、`NegY`、`PosZ`、`NegZ`。RGB8 沿用 sRGB。HDR 天空盒的六张面图都必须是 RGB16 或 RGBA16 PNG。RGB 记录含 Hα 的总场景线性 sRGB；RGBA16 的 A 记录 Hα 发射星云贡献的绝对 CIE $Y$，与 RGB 使用同一亮度标尺。A 不是透明度或亮度比例，不能直接沿用普通 PNG 的透明度通道。没有 Hα 的像素将 A 写为 `0`；RGB16 和 SDR 天空盒也按无 Hα 处理。
-
-导出时，PQ 编码前的每个像素须满足 $0\le Y_{\mathrm{H}\alpha}\le Y_{\mathrm{RGB}}$，其中 $Y_{\mathrm{RGB}}$ 是将写入图像的线性 RGB 对应的 CIE $Y$。运行时将 Hα 的贡献限制在总亮度内，以吸收各通道独立量化造成的轻微超量。
+替换天空盒时，每个目录须提供同尺寸的六张正方形面图：`PosX`、`NegX`、`PosY`、`NegY`、`PosZ`、`NegZ`。RGB8 沿用 sRGB。HDR 天空盒的六张面图都必须是 RGB16 或 RGBA16 PNG。RGB 存不含 Hα 谱线的场景线性 sRGB；RGBA16 的 A 单独存 Hα 发射星云的绝对 CIE $Y$，与 RGB 使用同一亮度标尺。A 不用于透明度或亮度比例，也不受恒星亮度限制。没有 Hα 的像素将 A 写为 `0`；RGB16 和 SDR 天空盒也按无 Hα 处理。
 
 HDR 图的各通道都使用 SMPTE ST 2084（PQ）编码。程序根据 PNG 的位深和颜色类型选择解码方式，不读取色彩配置；码值 `0` 对应场景线性值 `0`，`65535` 对应 `10000`。导出时，将各通道的线性值限制在 `[0, 10000]`、除以 `10000`，再用 ST 2084 的反 EOTF 并量化为 16 位整数。
 

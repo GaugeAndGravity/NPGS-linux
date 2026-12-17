@@ -1599,7 +1599,7 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
                     "iCamDataCoordisOutgoing","DEBUG","Prepass","Whitehole","InWhichUniverse","Grid","EnableHeatHaze","EnableShadowCulling", "ObserverMode","Polarization","UseImageDisk",
                     "Quality","UniverseSign",
                      "BlackHoleTime","BlackHoleMassSol", "Spin","Q2", "Mu", "AccretionRate","BackShiftMax","DensestarsurfaceR","DensestarBlackbodyIntensityExponent","DensestarRedShiftColorExponent","DensestarRedShiftIntensityExponent","DensestarBrightmut","InterRadiusRs", "OuterRadiusRs","ThinRs","Hopper", "Brightmut","Darkmut","Reddening","Saturation"
-                      , "BlackbodyIntensityExponent","RedShiftColorExponent","RedShiftIntensityExponent","ImageRotationSpeed","PolarizationAngle","HeatHaze","BackgroundBrightmut","PhotonRingBoost","PhotonRingColorTempBoost","BoostRot","JetRedShiftIntensityExponent","JetBrightmut","JetSaturation","JetShiftMax","BlendWeight","DiskShiftMax","SignedHorizonHalfGapRs","DiskFrequencyShiftExponent","HAlphaShift"},
+                      , "BlackbodyIntensityExponent","RedShiftColorExponent","RedShiftIntensityExponent","ImageRotationSpeed","PolarizationAngle","HeatHaze","BackgroundBrightmut","PhotonRingBoost","PhotonRingColorTempBoost","BoostRot","JetRedShiftIntensityExponent","JetBrightmut","JetSaturation","JetShiftMax","BlendWeight","DiskShiftMax","SignedHorizonHalfGapRs","DiskFrequencyShiftExponent"},
         .Set = 0,
         .Binding = 1,
         .Usage = vk::DescriptorType::eUniformBuffer
@@ -3893,7 +3893,6 @@ void FApplication::DumpArgsToJson(const std::string& filepath)
     DUMP_B(RedShiftIntensityExponent);
     DUMP_B(DiskShiftMax);
     DUMP_B(DiskFrequencyShiftExponent);
-    DUMP_B(HAlphaShift);
     DUMP_B(HeatHaze);
     DUMP_B(BackgroundBrightmut);
     DUMP_B(PhotonRingBoost);
