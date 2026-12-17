@@ -82,19 +82,33 @@ share/npgs/Assets/
 
 运行资源按可执行文件位置发现，`NPGS_ASSET_DIR` 作为显式绝对路径覆盖。可写的导出与缓存使用 XDG 目录，详见[使用指南](../doc/usage.md#资源与用户文件)。
 
+### 场景颜色
+
+场景采用 [W3C CSS Color 4 的线性 sRGB 与 XYZ D65 转换矩阵](https://www.w3.org/TR/css-color-4/#color-conversion-code)，允许负分量表示超出 sRGB 色域的颜色。CIE $Y$ 权重是正向矩阵的第二行 $(87098/409605,\ 175762/245763,\ 12673/175545)$，与天空盒制作所用的亮度定义一致。着色器共用 [`LinearSrgb.glsl`](../NPGS/Sources/Engine/Shaders/Common/LinearSrgb.glsl) 的正向矩阵和权重；LUT 生成器的 `LUMA` 和 `XYZ_TO_RGB`、以及 `Application.cpp` 截图导出的 `LumaWeights` 与之配套。
+
+光谱 LUT、体积预通道、场景与历史合成，以及 Bloom 都保留有符号 RGB；中间 FP16 写回使用对称的有限值范围。盘和喷流的饱和度以等 CIE $Y$ 的灰色为中心缩放色度。
+
+SDR 输出在叠加 Bloom 后，沿等 $Y$ 的方向将带负分量的颜色向灰色压缩，直到最小分量为零；逐通道衰减等模型产生的非正 $Y$ 在 SDR 出口以黑色表示。非负颜色直接进入原有的亮度曲线、调色和 sRGB 编码。
+
+批量截图从历史缓冲读取 Bloom 前的场景线性值。写入 Radiance RGBE 前，含负分量且 $Y>0$ 的像素使用相同的等 $Y$ 色域映射；含负分量且 $Y\le0$ 的像素写为黑色。非负像素直接编码，`1.0` 不构成分量上限。
+
 ### 天空频移 LUT
 
-`Textures/SkyFrequencyLut.rgba16f` 的[生成器](../NPGS/Tools/SkyFrequencyLut/generate.py)与下文的黑体 LUT 共用真空波长版 CIE 1931 2° 表。黑体分支先把输入色度投影到由普朗克谱积分得到的 CIE 1960 轨迹，再对移频后的 $gT$ 直接积分，沿新色温的轨迹法线保留色偏。极低温时移出公共指数因子，并细分积分区间以解析集中在长波端的谱。该分支的可见亮度增益为 $Y(gT)/Y(T)$ 。三波长分支使用非负 RGB 作为 645、510、440 nm 真空波长代理线的相对权重；对 $\lambda/g$ 在同一张 CIE 表内插值，表外响应为零。该分支的增益为 $g^4$ 乘以移频后与移频前的谱线 CIE $Y$ 之比；所有有效谱线移出波段时增益为零。线混合在裁剪负 RGB 通道前完成，色度使用线模型相对零频移的色彩变化来校准原色。两分支在 $0.02<|D_{uv}|<0.08$ 之间平滑过渡，混合的是各自乘上增益后的线性 RGB。
+`Textures/SkyFrequencyLut.rgba16f` 的[生成器](../NPGS/Tools/SkyFrequencyLut/generate.py)与下文的黑体 LUT 共用真空波长版 CIE 1931 2° 表。黑体分支先把输入色度投影到由普朗克谱积分得到的 CIE 1960 轨迹，再对移频后的 $gT$ 直接积分，沿新色温的轨迹法线保留色偏。若搬运后的色偏使 $X$ 或 $Z$ 为负，烘焙时将对应 XYZ 分量裁到零，保持 $Y=1$，再转为有符号线性 sRGB。这个限幅只约束 XYZ 非负。极低温时移出公共指数因子，并细分积分区间以解析集中在长波端的谱。该分支的可见亮度增益为 $Y(gT)/Y(T)$ 。
 
-文件没有头部，是一层 mip 的小端 `RGBA16F` 体积纹理，尺寸为 `128×128×65`，按 X、Y、Z 从快到慢排列。RGB 存非负、归一到 $Y=1$ 的线性 sRGB；A 存 $\log_2(1+G)$ ，其中 $G$ 是混合后的总可见亮度增益。增益量化为零的体素四通道全为零。中心切片 $g=1$ 存对应体素的原色与 $A=1$ ；网格点之间的色度由插值得到。
+三波长分支以 645、530、460 nm 的真空谱线 CIE XYZ 响应为列，解出合成输入 XYZ 的谱线强度。非负线性 sRGB 天空盒输入的色度位于三个 sRGB 原色在 CIE 1960 $uv$ 平面构成的三角形内。复核波长、CIE 表或网格的变更时，将该三角形与矩形 $[-\Delta u,\Delta u]\times[-\Delta v,\Delta v]$ 做闵可夫斯基和，其中 $\Delta u$、$\Delta v$ 是两轴的网格间距。用烘焙所用的同一张真空 CIE 表，检查扩展范围内（含边界）所有 $Y=1$ 网格节点的三个未裁剪权重均为正，以覆盖三线性采样所需的节点。对于代理谱线三角形外的网格节点，烘焙时将负谱线强度裁为零。
+
+移频保持各谱线强度，在同一张 CIE 表内按 $\lambda/g$ 插值，表外响应为零。移频色度直接取合成谱的色度，亮度增益为 $g^4$ 乘以移频后与移频前的合成谱 CIE $Y$ 之比，后者以实际采用的非负强度计算。所有有效谱线移出波段时增益为零。两分支在 $0.02<|D_{uv}|<0.08$ 之间平滑过渡，混合的是各自乘上增益后的有符号线性 RGB。
+
+文件没有头部，是一层 mip 的小端 `RGBA16F` 体积纹理，尺寸为 `128×128×65`，按 X、Y、Z 从快到慢排列。RGB 存归一到 $Y=1$ 的有符号线性 sRGB；A 存 $\log_2(1+G)$ ，其中 $G$ 是混合后的总可见亮度增益。增益量化为零的体素四通道全为零。中心切片 $g=1$ 存对应体素的原色与 $A=1$ ；网格点之间的色度由插值得到。
 
 X、Y 轴分别在 $u\in[0.12,0.46]$ 、 $v\in[0.10,0.38]$ 内等距取点；Z 轴映射带符号的 $\log_2 g$ 。默认 $g\in[1/1.5,1.5]$ 在 $\log_2 g$ 上等距，外侧各有 8 层，按 $|\log_2 g|$ 的等比序列延伸至 $2^{-14}$ 和 $2^{14}$ 。着色器的 [`ShiftSkyColor`](../NPGS/Sources/Engine/Shaders/BlackHole_common.glsl) 将坐标映射到体素中心并在边缘夹取，只做一次三线性采样。采样后的 RGB 重新归一到 $Y=1$ ，使零增益体素不会稀释插值色度；输出乘一次解码后的 $G$ 和输入 $Y$ 。背景亮度控件保留原有标度，频移上限仍由 `BackShiftMax` 控制。维护时需同步生成器、[应用端 `SkyFrequencyLut` 的纹理尺寸和采样器](../NPGS/Sources/Program/Application.cpp)以及着色器坐标映射；加载器仅能据文件长度核对体素数和大小。
 
-HDR 天空盒的 RGB 只含恒星，A 是同一亮度标尺下的 Hα 绝对 CIE $Y$。PQ 解码在上传和生成 mip 前完成，纹理过滤对两路亮度分别加权插值。着色器将采样后的 RGB 送入原 LUT，并把单位亮度的谱线 LUT 结果乘以采样后的 A，再将两路结果相加。A 为零时跳过谱线 LUT；谱线移出可见波段后，只有恒星的频移结果。
+HDR 天空盒的 RGB 只含恒星，A 是同一亮度标尺下的 Hα 绝对 CIE $Y$。PQ 解码在上传和生成 mip 前完成，纹理过滤对两路亮度分别加权插值。合成时用前景累计不透明度 $\alpha$ 得到标量透过率 $1-\alpha$，与天空盒 A 相乘后再乘到移频谱线的 RGB 上，保持谱线色度。恒星连续谱沿用逐通道衰减和负能量背景的风格化反色，处理后的两路结果相加。A 为零时跳过谱线 LUT；谱线移出可见波段后，只有恒星的频移结果。
 
-[`Textures/HAlphaLut.rgba16f` 的生成器](../NPGS/Tools/SkyFrequencyLut/generate_halpha.py)使用同一张真空波长 CIE 表。以 $\lambda_0=656.46\,\mathrm{nm}$ 为线心，取观测波长 $\lambda=\lambda_0/g$；单色近似下，积分谱线强度随 $g^4$ 变化，可见亮度增益为 $g^4\,\overline y(\lambda)/\overline y(\lambda_0)$。生成时把负 RGB 通道裁零、色度归一到 $Y=1$，再乘上增益。成品为从 359 到 831 nm 等距取样的 1024 项小端 RGBA16F，A 为零；端点在 CIE 表外，响应为零。运行时只需一次一维线性采样，表外落在零值端点。
+[`Textures/HAlphaLut.rgba16f` 的生成器](../NPGS/Tools/SkyFrequencyLut/generate_halpha.py)使用同一张真空波长 CIE 表。以 $\lambda_0=656.46\,\mathrm{nm}$ 为线心，取观测波长 $\lambda=\lambda_0/g$；单色近似下，积分谱线强度随 $g^4$ 变化，可见亮度增益为 $g^4\,\overline y(\lambda)/\overline y(\lambda_0)$。生成时将 CIE XYZ 转为有符号线性 sRGB，再乘以 $g^4/\overline y(\lambda_0)$。成品为从 359 到 831 nm 等距取样的 1024 项小端 RGBA16F，A 为零；端点在 CIE 表外，响应为零。运行时只需一次一维线性采样，表外落在零值端点。
 
-1024 项占 8 KiB，在亮度增益达到峰值 1% 的区间内，抽样相对误差低于 0.2%。复核方法：在 359–831 nm 上等距取 50,001 点，以 CIE 表逐段线性插值得到参考增益；对量化后的 LUT 做理想线性插值，将 RGB 转成 $Y$ 后比较。该误差不含 GPU 纹理插值误差。
+1024 项占 8 KiB。有符号通道相消会放大独立量化的亮度误差；烘焙时先量化 G、B，再由目标 $Y$ 和已量化的 G、B 求 R。在 359–831 nm 上等距取 50,001 点，对量化后的 LUT 做理想线性插值，转回 XYZ 并与逐段插值的 CIE 参考比较。在亮度增益达到峰值 1% 的区间内，$Y$ 最大相对误差约为 0.308%，CIE 1976 $u'v'$ 最大距离约为 0.000218；两项均不含 GPU 纹理插值误差。
 
 ### 黑体 LUT
 
@@ -102,7 +116,7 @@ HDR 天空盒的 RGB 只含恒星，A 是同一亮度标尺下的 Hα 绝对 CIE
 
 该 CSV 的署名与再分发条款见[资源与许可证](../doc/licensing.md#cie-1931-真空波长表)。
 
-生成的两份无头部纹理各有 256 项：`BlackbodyColor.rgba16f` 存负通道裁零后归一到 $Y=1$ 的线性 sRGB，`BlackbodyLuminance.r32f` 存 $\log_2[(Y(T)/T)/(Y(10^5\,\mathrm K)/10^5\,\mathrm K)]$ 。两表在 $\sqrt{100\,\mathrm K/T}\in[0,1]$ 上等距；热端用瑞利–金斯极限，低于 100 K 的亮度从末端值连续地接上以真空波长上界约 830.228 nm 为基准的维恩尾。
+生成的两份无头部纹理各有 256 项：`BlackbodyColor.rgba16f` 存归一到 $Y=1$ 的有符号线性 sRGB，`BlackbodyLuminance.r32f` 存 $\log_2[(Y(T)/T)/(Y(10^5\,\mathrm K)/10^5\,\mathrm K)]$ 。两表在 $\sqrt{100\,\mathrm K/T}\in[0,1]$ 上等距；热端用瑞利–金斯极限，低于 100 K 的亮度从末端值连续地接上以真空波长上界约 830.228 nm 为基准的维恩尾。
 
 两份文件都是小端裸数据，只上传一层 mip；色度表的 A 通道固定为零。调整尺寸或采样坐标时，同步更新生成器、[应用端纹理定义](../NPGS/Sources/Program/Application.cpp)和[着色器的 `BlackbodyLutCoord`](../NPGS/Sources/Engine/Shaders/BlackHole_common.glsl)。加载器按文件长度校验，不能区分等长的其他编码。
 
@@ -114,10 +128,10 @@ HDR 天空盒的 RGB 只含恒星，A 是同一亮度标尺下的 Hα 绝对 CIE
 
 复核时，先用 `cmake --build build/release --target npgs_resources` 生成纹理，按着色器坐标对量化后的 texel 做理想线性插值。参考 LUT 和表外求值代码均取自与 CSV 相同的 GR-raytracing 提交。参考资产为 `assets/blackbody/cie1931_2deg_xyz_1024.grbblut`（`GRBBLUT4`，SHA-256 `c209bc6c6fab2d9089ee09d430ca4ad88c7fd36b3acfbf99c74e2ec3d7365db0`）。表内按 `log(T)` 对 XYZ 做四点三次插值；表外使用 GR 的 `src/blackbody_common.c`（SHA-256 `613aff6c8e38ae35ceb64fd182bb9bc11f0d4af16aa4ffd15567e5aba9729d28`）中的冷端 `blackbody_low_hybrid_log_xyz` 与热端三项 `blackbody_rayleigh_jeans_xyz`。冷端输出为 $(\ln X,\ln Y,\ln Z)$ ，转线性 XYZ 时逐通道取 `exp`；求亮度比时可先用两温度的 $\ln Y$ 相减，再取指数，以免先还原低温 $Y$ 时下溢。
 
-- **色度：** 在 400.01–100,000 K 取 10,001 个对数等距点。把参考 XYZ 转为线性 sRGB，负通道裁零并归一到 $Y=1$ ，再与色度纹理的结果比较 CIE 1976 $u'v'$ 距离；最大抽样差约为 `0.0007404`。
+- **色度：** 在 400.01–100,000 K 取 10,001 个对数等距点，将色度纹理插值后的有符号 RGB 转回 XYZ，与参考比较 CIE 1976 $u'v'$ 距离。以逐区间 16 点 Gauss–Legendre 积分为参考，最大抽样差约为 `0.000103`。
 - **亮度：** 在 100– $10^9$ K 取 20,000 个对数等距点，与参考的 $Y(T)/Y(10^5\,\mathrm K)$ 比较；频移取 $g\in[0.25,4]$ 的 65 个对数等距点，比较 $Y(gT)/Y(T)$ ，只计入原温和移温都不低于 100 K 的样点。两项最大抽样相对误差均约为 **0.108%**。
 
-色度和归一化亮度也用真空波长表逐区间的 16 点 Gauss–Legendre 直接积分复核，最大抽样差在上述取整精度下相同。这些结果不包含 GPU 插值误差，也不验证 NPGS 的 100 K 以下维恩尾。
+归一化亮度也用真空波长表逐区间的 16 点 Gauss–Legendre 直接积分复核，最大抽样差在上述取整精度下相同。这些结果不包含 GPU 插值误差，也不验证 NPGS 的 100 K 以下维恩尾。
 
 支持 `R32_SFLOAT` 线性过滤的设备用一次硬件插值查询亮度。否则在启动时为 prepass 和 composite 选择 `BLACKBODY_MANUAL_LUMINANCE_FILTER` 变体，以最近邻采样器绑定同一张表，读取相邻两个 texel 后线性插值，坐标在表端夹取。色度始终用一次硬件插值。
 

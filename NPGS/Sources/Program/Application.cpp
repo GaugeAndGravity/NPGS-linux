@@ -2408,15 +2408,28 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
                 // 5. 保存当前任务的场景线性截图
                 void* data = device.mapMemory(stagingMemory, 0, bufferSize, vk::MemoryMapFlags());
 
-                // Unpack the scene-linear RGB from the FP16 history buffer.
+                // Map scene-linear FP16 RGB to the nonnegative gamut of Radiance RGBE.
+                // W3C CSS Color 4 Y row, matching Common/LinearSrgb.glsl.
+                const glm::vec3 LumaWeights(87098.0f / 409605.0f, 175762.0f / 245763.0f, 12673.0f / 175545.0f);
                 uint16_t* fp16_pixels = static_cast<uint16_t*>(data);
                 float* fp32_pixels = new float[3840 * 2160 * 3]; // HDR 文件通常只存 RGB 三通道
 
                 for (size_t p = 0; p < 3840 * 2160; ++p)
                 {
-                    fp32_pixels[p * 3 + 0] = glm::unpackHalf1x16(fp16_pixels[p * 4 + 0]);
-                    fp32_pixels[p * 3 + 1] = glm::unpackHalf1x16(fp16_pixels[p * 4 + 1]);
-                    fp32_pixels[p * 3 + 2] = glm::unpackHalf1x16(fp16_pixels[p * 4 + 2]);
+                    glm::vec3 color(glm::unpackHalf1x16(fp16_pixels[p * 4 + 0]),
+                                    glm::unpackHalf1x16(fp16_pixels[p * 4 + 1]),
+                                    glm::unpackHalf1x16(fp16_pixels[p * 4 + 2]));
+                    float minChannel = glm::min(color.r, glm::min(color.g, color.b));
+                    if (minChannel < 0.0f)
+                    {
+                        // Compress chroma at fixed Y; nonpositive Y maps to black.
+                        float luma = glm::max(glm::dot(color, LumaWeights), 0.0f);
+                        float scale = luma / (luma - minChannel);
+                        color = glm::max(glm::vec3(luma) + scale * (color - glm::vec3(luma)), glm::vec3(0.0f));
+                    }
+                    fp32_pixels[p * 3 + 0] = color.r;
+                    fp32_pixels[p * 3 + 1] = color.g;
+                    fp32_pixels[p * 3 + 2] = color.b;
                 }
 
                 // 文件名拼接（将除FOV以外的所有参量展开，并包含算出的横向跨度 Span）
@@ -2432,9 +2445,9 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
                     + "_Pol" + std::to_string(task.Polarization)
                     + "_Span" + std::to_string(span) + ".hdr";
 
-                // 使用 stbi_write_hdr 保存真正的浮点数矩阵
+                // Encode the mapped scene-linear values without a display tone curve.
                 if (stbi_write_hdr(filename.c_str(), 3840, 2160, 3, fp32_pixels))
-                    std::cout << "  -> Saved RAW HDR: " << filename << std::endl;
+                    std::cout << "  -> Saved HDR: " << filename << std::endl;
                 else
                     NpgsCoreError("Failed to write screenshot: {}", filename);
 

@@ -26,5 +26,5 @@ void main()
     OutDistortionFlag.xyz = res.EscapeDir * res.FreqShift;
     OutDistortionFlag.w   = res.Status;
 
-    OutVolumetric = vec4(clamp(res.AccumColor.rgb, vec3(0.0), vec3(kFp16Max)), res.AccumColor.a);
+    OutVolumetric = vec4(clamp(res.AccumColor.rgb, vec3(-kFp16Max), vec3(kFp16Max)), res.AccumColor.a);
 }

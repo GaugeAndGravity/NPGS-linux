@@ -8,7 +8,8 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "BlackbodyLut"))
 from blackbody_spectrum import (
-    blackbody_uv_normal_log_y, cie_xyz_at_wavelength, quadrature_samples, xyz_over_temperature,
+    LUMA, blackbody_uv_normal_log_y, cie_xyz_at_wavelength, quadrature_samples,
+    xyz_over_temperature, xyz_to_rgb,
 )
 
 
@@ -23,9 +24,8 @@ MAX_LOG_SHIFT = 14.0
 MIN_LOG_TEMP, MAX_LOG_TEMP = math.log2(1000.0), math.log2(1e6)
 TRACK_SEGMENTS = 384
 LOG_TEMP_STEP = (MAX_LOG_TEMP - MIN_LOG_TEMP) / TRACK_SEGMENTS
-LUMA = (0.2126729, 0.7151522, 0.0721750)
-# Representative vacuum wavelengths for recovering a line mixture from RGB.
-LINE_WAVELENGTHS = (645.0, 510.0, 440.0)
+# Representative vacuum wavelengths for solving a line mixture from CIE XYZ.
+LINE_WAVELENGTHS = (645.0, 530.0, 460.0)
 PACK_TEXEL = struct.Struct("<4e")
 # Halfway to the smallest positive binary16 value; ties round to zero.
 HALF_ZERO_LIMIT = 2.0 ** -25
@@ -66,35 +66,44 @@ def luminance(r, g, b):
     return r * LUMA[0] + g * LUMA[1] + b * LUMA[2]
 
 
-def unit_luminance(r, g, b):
-    r, g, b = max(r, 0.0), max(g, 0.0), max(b, 0.0)
+def signed_unit_luminance(r, g, b):
     y = luminance(r, g, b)
     if y == 0.0:
         return (0.0, 0.0, 0.0)
     return r / y, g / y, b / y
 
 
-def xyz_to_rgb(x, y, z):
-    return (
-        3.2404542 * x - 1.5371385 * y - 0.4985314 * z,
-        -0.9692660 * x + 1.8760108 * y + 0.0415560 * z,
-        0.0556434 * x - 0.2040259 * y + 1.0572252 * z,
-    )
+def uv_to_xyz(u, v):
+    return 1.5 * u / v, 1.0, (4.0 - u - 10.0 * v) / (2.0 * v)
 
 
 def uv_to_rgb(u, v):
-    # Invert CIE 1960 UCS with Y=1, then convert XYZ to linear sRGB.
-    x = 1.5 * u / v
-    z = (4.0 - u - 10.0 * v) / (2.0 * v)
-    return unit_luminance(*xyz_to_rgb(x, 1.0, z))
+    # Invert CIE 1960 UCS with Y=1, then convert signed XYZ to linear sRGB.
+    return signed_unit_luminance(*xyz_to_rgb(*uv_to_xyz(u, v)))
+
+
+def clamped_xyz_uv_to_rgb(u, v):
+    # Keep Y=1, clamp negative X/Z to zero, then keep signed linear sRGB channels.
+    x, y, z = uv_to_xyz(u, v)
+    return signed_unit_luminance(*xyz_to_rgb(max(0.0, x), y, max(0.0, z)))
 
 
 def spectral_columns(shift):
     return tuple(cie_xyz_at_wavelength(nm / shift) for nm in LINE_WAVELENGTHS)
 
 
-def spectral_xyz(rgb, columns):
-    r, g, b = rgb
+def invert_3x3(matrix):
+    (a, b, c), (d, e, f), (g, h, i) = matrix
+    determinant = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+    return (
+        ((e * i - f * h) / determinant, (c * h - b * i) / determinant, (b * f - c * e) / determinant),
+        ((f * g - d * i) / determinant, (a * i - c * g) / determinant, (c * d - a * f) / determinant),
+        ((d * h - e * g) / determinant, (b * g - a * h) / determinant, (a * e - b * d) / determinant),
+    )
+
+
+def spectral_xyz(weights, columns):
+    r, g, b = weights
     return tuple(r * x + g * y + b * z for x, y, z in zip(*columns))
 
 
@@ -110,6 +119,8 @@ def bake(output):
     samples = quadrature_samples()
     track = blackbody_track(samples)
     unshifted_columns = spectral_columns(1.0)
+    unshifted_rows = tuple(tuple(column[row] for column in unshifted_columns) for row in range(3))
+    unshifted_inverse = invert_3x3(unshifted_rows)
     unshifted_blackbodies = {}
     colors = []
     for y in range(HEIGHT):
@@ -120,11 +131,12 @@ def bake(output):
             t = min(1.0, max(0.0, (abs(duv) - 0.02) / 0.06))
             blackbody_weight = 1.0 - t * t * (3.0 - 2.0 * t)
             rgb = uv_to_rgb(u, v)
-            line_y, line_rgb = 0.0, (0.0, 0.0, 0.0)
-            if blackbody_weight < 1.0:
-                xyz = spectral_xyz(rgb, unshifted_columns)
-                line_y = xyz[1]
-                line_rgb = unit_luminance(*xyz_to_rgb(*xyz))
+            xyz = uv_to_xyz(u, v)
+            # Offline limitation: unreachable rectangle nodes may solve to negative
+            # proxy-line weights; clip only those spectral weights to zero.
+            weights = tuple(max(0.0, sum(row[i] * xyz[i] for i in range(3)))
+                            for row in unshifted_inverse)
+            line_y = spectral_xyz(weights, unshifted_columns)[1]
             residual_u = residual_v = 0.0
             if blackbody_weight > 0.0:
                 if position not in unshifted_blackbodies:
@@ -134,7 +146,7 @@ def bake(output):
                 # Anchor the shift to the integrated reference, including at track endpoints.
                 residual_u = u - (base_u + duv * base_nu)
                 residual_v = v - (base_v + duv * base_nv)
-            colors.append((rgb, line_y, line_rgb, residual_u, residual_v, position, duv, blackbody_weight))
+            colors.append((rgb, weights, line_y, residual_u, residual_v, position, duv, blackbody_weight))
 
     center = INNER_SLICES + OUTER_SLICES
     data = bytearray((2 * center + 1) * WIDTH * HEIGHT * PACK_TEXEL.size)
@@ -147,7 +159,7 @@ def bake(output):
         columns = spectral_columns(2.0 ** log_shift)
         line_intensity_scale = 2.0 ** (4.0 * log_shift)
         shifted_blackbodies = {}
-        for index, (rgb, line_y, line_rgb, residual_u, residual_v, position, duv, weight) in enumerate(colors):
+        for index, (rgb, weights, line_y, residual_u, residual_v, position, duv, weight) in enumerate(colors):
             thermal, spectral = rgb, rgb
             thermal_gain = spectral_gain = 0.0
             if weight > 0.0:
@@ -155,15 +167,12 @@ def bake(output):
                     temperature = 2.0 ** (MIN_LOG_TEMP + position * LOG_TEMP_STEP + log_shift)
                     shifted_blackbodies[position] = blackbody_uv_normal_log_y(temperature, samples)
                 u, v, nu, nv, log_y = shifted_blackbodies[position]
-                thermal = uv_to_rgb(u + duv * nu + residual_u, v + duv * nv + residual_v)
+                thermal = clamped_xyz_uv_to_rgb(u + duv * nu + residual_u, v + duv * nv + residual_v)
                 thermal_gain = weight * math.exp(log_y - unshifted_blackbodies[position][4])
             if weight < 1.0:
-                xyz = spectral_xyz(rgb, columns)
+                xyz = spectral_xyz(weights, columns)
                 if xyz[1] > 0.0:
-                    shifted = unit_luminance(*xyz_to_rgb(*xyz))
-                    # Keep the source RGB and apply only the line model's change in color.
-                    spectral = unit_luminance(*(original + new - base
-                                                for original, new, base in zip(rgb, shifted, line_rgb)))
+                    spectral = signed_unit_luminance(*xyz_to_rgb(*xyz))
                     spectral_gain = (1.0 - weight) * line_intensity_scale * xyz[1] / line_y
             mixed = tuple(thermal_gain * bb + spectral_gain * line for bb, line in zip(thermal, spectral))
             gain = luminance(*mixed)

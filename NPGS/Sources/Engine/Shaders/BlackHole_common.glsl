@@ -1,6 +1,7 @@
 
 #extension GL_EXT_samplerless_texture_functions : enable
 #include "Common/CoordConverter.glsl"
+#include "Common/LinearSrgb.glsl"
 #include "Common/NumericConstants.glsl"
 
 // =============================================================================
@@ -213,7 +214,6 @@ float Shape(float x, float Alpha, float Beta)
 // SECTION 3: 颜色与光谱函数     采样与后处理
 // =============================================================================
 
-const vec3 kLinearRgbLuma = vec3(0.2126729, 0.7151522, 0.0721750);
 
 // Match Tools/BlackbodyLut/generate.py. The sampler clamps at the endpoint
 // texels, which represent T=∞ and 100 K.
@@ -265,12 +265,10 @@ vec3 DiskBlackbodyRgb(float ObservedTemperature, float ColorTemperatureScale)
 
 vec3 AdjustLinearSaturation(vec3 Color, float Saturation)
 {
-    Color = max(Color, vec3(0.0));
     float Luma = dot(Color, kLinearRgbLuma);
     vec3 Chroma = Color - vec3(Luma);
-    // Limit chroma before a channel goes negative, preserving luminance and hue.
-    float ChromaLimit = Luma / max(max(-Chroma.r, max(-Chroma.g, -Chroma.b)), 1e-20);
-    return max(vec3(Luma) + clamp(1.0 + Saturation, 0.0, ChromaLimit) * Chroma, vec3(0.0));
+    // Keep signed out-of-gamut channels; only the saturation factor has a lower bound.
+    return vec3(Luma) + max(1.0 + Saturation, 0.0) * Chroma;
 }
 
 vec3 WavelengthToRgb(float wavelength) {
@@ -302,11 +300,7 @@ vec3 WavelengthToRgb(float wavelength) {
 
 vec3 ShiftSkyColor(vec3 LinearRgb, float Shift)
 {
-    const mat3 RGBToXYZ = mat3(
-        0.4124564, 0.2126729, 0.0193339,
-        0.3575761, 0.7151522, 0.1191920,
-        0.1804375, 0.0721750, 0.9503041);
-    vec3 XYZ = RGBToXYZ * LinearRgb;
+    vec3 XYZ = kLinearSrgbToXyz * LinearRgb;
     if (XYZ.y <= 0.0) return vec3(0.0);
 
     vec2 uv = vec2(4.0, 6.0) * XYZ.xy / dot(XYZ, vec3(1.0, 15.0, 3.0));
@@ -349,7 +343,8 @@ vec3 ShiftHAlphaColor(float LineLuminance, float Shift)
 
 //                                                                    立体角比            入射立体角
 vec3 SampleBackground(vec3 Dir, vec3 DirDx, vec3 DirDy, float Shift, float Status,
-                      float Magnification, float ScreenSolidAngle)
+                      float Magnification, float ScreenSolidAngle,
+                      float LineTransmittance, out vec3 HAlpha)
 {
     vec4 Backcolor;
 
@@ -401,10 +396,10 @@ vec3 SampleBackground(vec3 Dir, vec3 DirDx, vec3 DirDy, float Shift, float Statu
     if (gl_FragCoord.y/ iResolution.y>0.5&&iDEBUG==6) Backcolor *= Magnification;//mix(1.0, StarMultiplier, PointSourceMask);
     // =================================================================
 
-    vec3 Color = ShiftSkyColor(Backcolor.rgb, Shift);
+    HAlpha = vec3(0.0);
     if (Backcolor.a != 0.0)
-        Color += ShiftHAlphaColor(Backcolor.a, Shift);
-    return iBackgroundBrightmut * Color;
+        HAlpha = ShiftHAlphaColor(Backcolor.a * (iBackgroundBrightmut * LineTransmittance), Shift);
+    return iBackgroundBrightmut * ShiftSkyColor(Backcolor.rgb, Shift);
 }
 // =============================================================================
 // SECTION 4: 广相计算。Y为自旋方向，ins/outgoing方向笛卡尔形式kerrscild系。+++-。

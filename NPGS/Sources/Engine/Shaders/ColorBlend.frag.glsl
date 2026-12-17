@@ -1,6 +1,8 @@
 #version 450
 #pragma shader_stage(fragment)
 
+#include "Common/LinearSrgb.glsl"
+
 layout(location = 0) out vec4 FragColor;
 
 layout(set = 0, binding = 0) uniform GameArgs
@@ -117,6 +119,16 @@ void main()
     vec2 FragUv = gl_FragCoord.xy / iResolution;
     vec3 Color  = ColorFetch(FragUv);
     Color += GetBloom(FragUv) * 0.08;
+
+    // Compress chromaticity toward the neutral axis at constant luminance so
+    // negative channels reach the non-negative boundary before the tone curve.
+    if (any(lessThan(Color, vec3(0.0))))
+    {
+        // Per-channel scene attenuation can give an out-of-gamut color nonpositive Y.
+        float Luma  = max(dot(Color, kLinearRgbLuma), 0.0);
+        float Scale = Luma / (Luma - min(Color.r, min(Color.g, Color.b)));
+        Color = max(Luma + Scale * (Color - Luma), vec3(0.0));
+    }
 
     // Tonemapping and color grading
     Color = pow(Color, vec3(1.5));

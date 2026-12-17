@@ -167,8 +167,12 @@ void main()
         // A direction jump across different skies (or the shadow) is not a texture footprint.
         vec3 SkyDx = SameSkyX ? DirDx : vec3(0.0);
         vec3 SkyDy = SameSkyY ? DirDy : vec3(0.0);
+        float invA = 1.0 - FinalColor.a;
+        vec3 HAlpha;
+        // Apply the opacity-derived scalar to H-alpha luminance before the line
+        // joins the stellar background, whose artistic tint is per-channel.
         vec3 Bg = SampleBackground(CurrentDir, SkyDx, SkyDy, CurrentShift, CurrentStatus,
-                                   Magnification, ScreenSolidAngle);
+                                   Magnification, ScreenSolidAngle, invA, HAlpha);
         
         float rawStatus = CurrentStatus;            
         CurrentStatus   = round(rawStatus);         
@@ -178,12 +182,15 @@ void main()
             float cMax = max(max(Bg.r, Bg.g), Bg.b);
             float cMin = min(min(Bg.r, Bg.g), Bg.b);
             Bg = vec3(cMax + cMin) - Bg;
-            if(iWhitehole==0) Bg=vec3(0.0);
+            if (iWhitehole == 0)
+            {
+                Bg = vec3(0.0);
+                HAlpha = vec3(0.0);
+            }
         }
-        float invA = 1.0 - FinalColor.a;
         vec3 colorFactor = pow(vec3(invA), vec3(1.0, 1.6, 2.5));
         
-        FinalColor.rgb += Bg * colorFactor;
+        FinalColor.rgb += Bg * colorFactor + HAlpha;
     }
 
     
@@ -193,8 +200,8 @@ void main()
 
     FinalColor.a = clamp(FinalColor.a, 0.0, 1.0);
 
-    // Mix scene-linear values, then clamp RGB for the FP16 attachment.
+    // Mix scene-linear values, then clamp RGB to the finite FP16 attachment range.
     vec4 PrevColor = texelFetch(iHistoryTex, ivec2(gl_FragCoord.xy), 0);
     vec4 Blended = mix(PrevColor, FinalColor, iBlendWeight);
-    FragColor = vec4(clamp(Blended.rgb, vec3(0.0), vec3(kFp16Max)), Blended.a);
+    FragColor = vec4(clamp(Blended.rgb, vec3(-kFp16Max), vec3(kFp16Max)), Blended.a);
 }

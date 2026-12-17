@@ -146,5 +146,5 @@ void main()
     FragColor = vec4(GaussBlur(FragUv, ibHorizontal), 1.0);
 #endif
 
-    imageStore(iStorageImage, TexelCoord, vec4(min(FragColor.rgb, vec3(kFp16Max)), FragColor.a));
+    imageStore(iStorageImage, TexelCoord, vec4(clamp(FragColor.rgb, vec3(-kFp16Max), vec3(kFp16Max)), FragColor.a));
 }

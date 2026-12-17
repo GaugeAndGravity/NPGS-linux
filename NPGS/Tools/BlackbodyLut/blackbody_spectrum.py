@@ -9,6 +9,18 @@ from pathlib import Path
 
 PLANCK_C2_NM_K = 1.438776877e7
 GAUSS_OFFSETS = (0.5 - math.sqrt(1 / 12), 0.5 + math.sqrt(1 / 12))
+# W3C CSS Color 4, matching the forward transform in Common/LinearSrgb.glsl.
+LUMA = (87098 / 409605, 175762 / 245763, 12673 / 175545)
+XYZ_TO_RGB = (
+    (12831 / 3959, -329 / 214, -1974 / 3959),
+    (-851781 / 878810, 1648619 / 878810, 36519 / 878810),
+    (705 / 12673, -2585 / 12673, 705 / 667),
+)
+
+
+def xyz_to_rgb(x, y, z):
+    """Convert CIE XYZ to linear sRGB, preserving signed channels."""
+    return tuple(row[0] * x + row[1] * y + row[2] * z for row in XYZ_TO_RGB)
 
 
 @lru_cache(maxsize=1)
