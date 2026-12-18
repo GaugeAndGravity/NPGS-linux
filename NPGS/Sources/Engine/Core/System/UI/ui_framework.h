@@ -156,7 +156,9 @@ public:
     // 全局状态
     bool m_input_blocked = false;        // 外部逻辑（如相机旋转）是否阻塞UI输入
     UIElement* m_focused_element = nullptr;  // 当前拥有键盘焦点的元素
-    UIElement* m_captured_element = nullptr; // 当前捕获鼠标输入的元素（例如，按钮被按下时）
+    // Non-owning; mutate via the capture API. Detaching a subtree or destroying
+    // its capture owner clears this pointer before the owner becomes invalid.
+    UIElement* m_captured_element = nullptr;
 
     // Tooltip 相关
     std::string m_tooltip_candidate_key;      // 当前鼠标悬停元素的tooltip key
@@ -213,6 +215,8 @@ public:
     void ClearFocus();
     void SetCapture(UIElement* element);
     void ReleaseCapture();
+    // Drop capture without a release event and clear the old owner's press/hover state.
+    void CancelCapture();
     bool IsCapturing() const { return m_captured_element != nullptr; }
 
 private:
@@ -252,6 +256,9 @@ public:
     using TweenCallback = std::function<void()>;
 
     // --- 事件回调 ---
+    // Mouse release clears capture before invoking this callback, which may capture another element.
+    // If the callback detaches the clicked element, a separate owner must keep it alive until
+    // the full HandleMouseEvent call returns.
     std::function<void()> on_click;
 
     // --- 基础属性 ---
@@ -287,8 +294,9 @@ public:
 
     // --- 资源与层级 ---
     ImFont* m_font = nullptr;
-    UIRoot* m_root = nullptr;
+    UIRoot* m_root = nullptr; // Non-owning; null throughout a detached subtree.
     UIElement* m_parent = nullptr;
+    // Change ownership through AddChild/RemoveChild/ClearChildren.
     std::vector<Ptr> m_children;
 
     // --- 动画系统 ---
@@ -302,7 +310,7 @@ public:
     };
     std::vector<Tween> m_tweens;
 
-    virtual ~UIElement() = default;
+    virtual ~UIElement();
 
     // --- 核心流程虚函数 ---
 
@@ -332,6 +340,7 @@ public:
     virtual void Draw(ImDrawList* draw_list);
 
     // --- 事件处理虚函数 ---
+    // The receiver must stay alive through the entire virtual call, including callbacks.
     virtual void HandleMouseEvent(const ImVec2& mouse_pos, bool mouse_down, bool mouse_clicked, bool mouse_released, bool& external_handled);
     virtual bool HandleKeyboardEvent();
 
@@ -344,8 +353,14 @@ public:
     void InvalidateIDCache();
 
     // 层级管理
+    // Requires a non-null, detached, non-root child outside this element's ancestor chain.
     void AddChild(Ptr child);
     void RemoveChild(Ptr child);
+    void ClearChildren();
+    // Pointer-only query over this live subtree; never dereferences element.
+    bool SubtreeContains(const UIElement* element) const;
+    void ClearSubtreeInteraction();
+    // Clear local interaction state recursively, without invoking user callbacks.
     virtual void ResetInteraction();
 
     // 功能性链式调用API
@@ -375,6 +390,10 @@ public:
 protected:
     // 仅更新自身状态，不递归子节点
     virtual void UpdateSelf(float dt);
+
+private:
+    void SetSubtreeRoot(UIRoot* root);
+    void DetachChild(UIElement& child, bool reset_interaction = true);
 };
 
 

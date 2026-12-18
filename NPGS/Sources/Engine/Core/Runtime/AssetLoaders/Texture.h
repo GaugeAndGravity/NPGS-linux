@@ -48,6 +48,11 @@ protected:
 
     FImageData LoadImage(const auto* Source, std::size_t Size, vk::Format ImageFormat, bool bFlipVertically);
 
+    void CreateTextureFromData(const std::byte* Source, vk::DeviceSize Size, vk::Format InitialFormat, vk::Format FinalFormat,
+                               vk::ImageType ImageType, vk::ImageViewType ImageViewType, vk::Extent3D Extent,
+                               vk::ImageCreateFlags Flags, std::uint32_t ArrayLayers, bool bGenerateMipmaps,
+                               vk::ComponentMapping Components = {});
+
     void CreateTextureInternal(Graphics::FStagingBuffer* StagingBuffer, vk::Format InitialFormat, vk::Format FinalFormat,
                                vk::ImageType ImageType, vk::ImageViewType ImageViewType, vk::Extent3D Extent,
                                vk::ImageCreateFlags Flags, std::uint32_t ArrayLayers, bool bGenerateMipmaps,
@@ -115,8 +120,7 @@ private:
                        vk::Format FinalFormat, vk::ImageCreateFlags Flags, bool bGenerateMipmaps);
 
 private:
-    Graphics::FStagingBufferPool* _StagingBufferPool;
-    vk::Extent2D                  _ImageExtent;
+    vk::Extent2D _ImageExtent;
 };
 
 class FTextureCube : public FTextureBase
@@ -173,8 +177,7 @@ private:
                        vk::Format FinalFormat, vk::ImageCreateFlags Flags, bool bGenerateMipmaps);
 
 private:
-    Graphics::FStagingBufferPool* _StagingBufferPool;
-    vk::Extent2D                  _ImageExtent;
+    vk::Extent2D _ImageExtent;
 };
 
 class FRawTexture : public FTextureBase

@@ -25,6 +25,18 @@ _ASSET_BEGIN
 
 namespace
 {
+    void CheckTextureUpload(vk::Result Result, const char* Operation)
+    {
+        if (Result != vk::Result::eSuccess)
+            throw std::runtime_error(std::format("{}: {}", Operation, vk::to_string(Result)));
+    }
+
+    void SubmitTextureUpload(const Graphics::FVulkanContext& Context, const Graphics::FVulkanCommandBuffer& CommandBuffer)
+    {
+        CheckTextureUpload(CommandBuffer.End(), "End texture upload commands");
+        CheckTextureUpload(Context.ExecuteGraphicsCommands(CommandBuffer), "Execute texture upload commands");
+    }
+
     enum class EPng16Kind { kNone, kRgb, kRgba };
 
     EPng16Kind DetectPng16(const std::string& Filename)
@@ -216,11 +228,11 @@ namespace
 
     void GenerateMipmaps(const Graphics::FVulkanCommandBuffer& CommandBuffer, vk::Image Image,
                          vk::Extent3D Extent, std::uint32_t MipLevels, std::uint32_t ArrayLayers,
-                         vk::Filter Filter, const Graphics::FImageMemoryBarrierParameterPack& FinalBarrier)
+                         vk::Filter Filter, const Graphics::FImageMemoryBarrierParameterPack& FinalBarrier,
+                         std::vector<vk::ImageBlit>& Regions)
     {
         if (ArrayLayers > 1)
         {
-            std::vector<vk::ImageBlit> Regions(ArrayLayers);
             vk::ImageSubresourceRange InitialMipRange(vk::ImageAspectFlagBits::eColor, 0, 1, 0, ArrayLayers);
 
             vk::ImageMemoryBarrier2 InitImageBarrier(
@@ -491,7 +503,6 @@ void FTextureBase::CreateTextureInternal(Graphics::FStagingBuffer* StagingBuffer
 
     std::uint32_t MipLevels = bGenerateMipmaps ? CalculateMipLevels(Extent) : 1;
     CreateImageMemory(ImageType, InitialFormat, Extent, MipLevels, ArrayLayers, Flags);
-    CreateImageView(ImageViewType, FinalFormat, MipLevels, ArrayLayers, {}, Components);
 
     if (InitialFormat == FinalFormat)
     {
@@ -529,16 +540,17 @@ void FTextureBase::CreateTextureInternal(Graphics::FStagingBuffer* StagingBuffer
             {
                 ConversionImage = std::make_unique<Graphics::FVulkanImageMemory>(ImageCreateInfo, vk::MemoryPropertyFlagBits::eDeviceLocal);
             }
+            if (!ConversionImage->IsValid())
+                throw std::runtime_error("Failed to create texture conversion image");
 
             CopyBlitGenerateTexture(*StagingBuffer->GetBuffer(), Extent, MipLevels, ArrayLayers, vk::Filter::eLinear,
                                     *ConversionImage->GetResource(), *ConversionImage->GetResource());
 
             CreateImageMemory(ImageType, FinalFormat, Extent, MipLevels, ArrayLayers, Flags);
-            CreateImageView(ImageViewType, FinalFormat, MipLevels, ArrayLayers, {}, Components);
 
             auto* VulkanContext = Graphics::FVulkanContext::GetClassInstance();
             auto& CommandBuffer = VulkanContext->GetTransferCommandBuffer();
-            CommandBuffer.Begin(vk::CommandBufferUsageFlagBits::eOneTimeSubmit);
+            CheckTextureUpload(CommandBuffer.Begin(vk::CommandBufferUsageFlagBits::eOneTimeSubmit), "Begin texture conversion commands");
 
             Graphics::FImageMemoryBarrierParameterPack SrcBarrier(
                 vk::PipelineStageFlagBits2::eTopOfPipe,
@@ -638,10 +650,30 @@ void FTextureBase::CreateTextureInternal(Graphics::FStagingBuffer* StagingBuffer
                           Region, vk::Filter::eLinear, *_ImageMemory->GetResource());
             }
 
-            CommandBuffer.End();
-            VulkanContext->ExecuteGraphicsCommands(CommandBuffer);
+            SubmitTextureUpload(*VulkanContext, CommandBuffer);
         }
     }
+
+    CreateImageView(ImageViewType, FinalFormat, MipLevels, ArrayLayers, {}, Components);
+}
+
+void FTextureBase::CreateTextureFromData(const std::byte* Source, vk::DeviceSize Size, vk::Format InitialFormat,
+                                         vk::Format FinalFormat, vk::ImageType ImageType, vk::ImageViewType ImageViewType,
+                                         vk::Extent3D Extent, vk::ImageCreateFlags Flags, std::uint32_t ArrayLayers,
+                                         bool bGenerateMipmaps, vk::ComponentMapping Components)
+{
+    auto* Pool = Graphics::FStagingBufferPool::GetInstance();
+    const VmaAllocationCreateInfo StagingCreateInfo{ .usage = VMA_MEMORY_USAGE_CPU_TO_GPU };
+    auto Discard = [Pool](Graphics::FStagingBuffer* Buffer) { Pool->DiscardBuffer(Buffer); };
+    std::unique_ptr<Graphics::FStagingBuffer, decltype(Discard)> StagingBuffer(
+        Pool->AcquireBuffer(Size, _Allocator ? &StagingCreateInfo : nullptr), Discard);
+
+    CheckTextureUpload(StagingBuffer->SubmitBufferData(0, 0, Size, Source), "Write texture staging data");
+    CreateTextureInternal(StagingBuffer.get(), InitialFormat, FinalFormat, ImageType, ImageViewType,
+                          Extent, Flags, ArrayLayers, bGenerateMipmaps, Components);
+
+    Pool->ReleaseBuffer(StagingBuffer.get());
+    StagingBuffer.release();
 }
 
 void FTextureBase::CreateImageMemory(vk::ImageType ImageType, vk::Format Format, vk::Extent3D Extent,
@@ -667,6 +699,8 @@ void FTextureBase::CreateImageMemory(vk::ImageType ImageType, vk::Format Format,
     {
         _ImageMemory = std::make_unique<Graphics::FVulkanImageMemory>(ImageCreateInfo, vk::MemoryPropertyFlagBits::eDeviceLocal);
     }
+    if (!_ImageMemory->IsValid())
+        throw std::runtime_error("Failed to create texture image");
 }
 
 void FTextureBase::CreateImageView(vk::ImageViewType ImageViewType, vk::Format Format, std::uint32_t MipLevels,
@@ -675,8 +709,9 @@ void FTextureBase::CreateImageView(vk::ImageViewType ImageViewType, vk::Format F
     vk::ImageSubresourceRange ImageSubresourceRange(vk::ImageAspectFlagBits::eColor, 0, MipLevels, 0, ArrayLayers);
 
     _ImageView = std::make_unique<Graphics::FVulkanImageView>(_ImageMemory->GetResource(), ImageViewType, Format,
-                                                              Components, ImageSubresourceRange, Flags);
-
+                                                               Components, ImageSubresourceRange, Flags);
+    if (!_ImageView->IsValid())
+        throw std::runtime_error("Failed to create texture image view: " + vk::to_string(_ImageView->GetStatus()));
 }
 
 void FTextureBase::CopyBlitGenerateTexture(vk::Buffer SrcBuffer, vk::Extent3D Extent, std::uint32_t MipLevels, std::uint32_t ArrayLayers,
@@ -700,9 +735,11 @@ void FTextureBase::CopyBlitGenerateTexture(vk::Buffer SrcBuffer, vk::Extent3D Ex
     bool bGenerateMipmaps = MipLevels > 1;
     bool bNeedBlit        = DstImageSrcBlit != DstImageDstBlit;
 
+    // Allocate any CPU scratch space before beginning the shared command buffer.
+    std::vector<vk::ImageBlit> MipRegions(bGenerateMipmaps && ArrayLayers > 1 ? ArrayLayers : 0);
     auto* VulkanContext = Graphics::FVulkanContext::GetClassInstance();
     auto& CommandBuffer = VulkanContext->GetTransferCommandBuffer();
-    CommandBuffer.Begin(vk::CommandBufferUsageFlagBits::eOneTimeSubmit);
+    CheckTextureUpload(CommandBuffer.Begin(vk::CommandBufferUsageFlagBits::eOneTimeSubmit), "Begin texture copy commands");
 
     vk::ImageSubresourceLayers Subresource(vk::ImageAspectFlagBits::eColor, 0, 0, ArrayLayers);
     vk::BufferImageCopy BufferImageCopy = vk::BufferImageCopy()
@@ -738,11 +775,10 @@ void FTextureBase::CopyBlitGenerateTexture(vk::Buffer SrcBuffer, vk::Extent3D Ex
 
     if (bGenerateMipmaps)
     {
-        GenerateMipmaps(CommandBuffer, DstImageDstBlit, Extent, MipLevels, ArrayLayers, Filter, kBarriers[0]);
+        GenerateMipmaps(CommandBuffer, DstImageDstBlit, Extent, MipLevels, ArrayLayers, Filter, kBarriers[0], MipRegions);
     }
 
-    CommandBuffer.End();
-    VulkanContext->ExecuteGraphicsCommands(CommandBuffer);
+    SubmitTextureUpload(*VulkanContext, CommandBuffer);
 }
 
 void FTextureBase::BlitGenerateTexture(vk::Image SrcImage, vk::Extent3D Extent, std::uint32_t MipLevels,
@@ -767,9 +803,10 @@ void FTextureBase::BlitGenerateTexture(vk::Image SrcImage, vk::Extent3D Extent, 
     bool bNeedBlit        = SrcImage != DstImage;
     if (bGenerateMipmaps || bNeedBlit)
     {
+        std::vector<vk::ImageBlit> MipRegions(bGenerateMipmaps && ArrayLayers > 1 ? ArrayLayers : 0);
         auto* VulkanContext = Graphics::FVulkanContext::GetClassInstance();
         auto& CommandBuffer = VulkanContext->GetTransferCommandBuffer();
-        CommandBuffer.Begin(vk::CommandBufferUsageFlagBits::eOneTimeSubmit);
+        CheckTextureUpload(CommandBuffer.Begin(vk::CommandBufferUsageFlagBits::eOneTimeSubmit), "Begin texture blit commands");
 
         if (bNeedBlit)
         {
@@ -811,17 +848,16 @@ void FTextureBase::BlitGenerateTexture(vk::Image SrcImage, vk::Extent3D Extent, 
 
         if (bGenerateMipmaps)
         {
-            GenerateMipmaps(CommandBuffer, DstImage, Extent, MipLevels, ArrayLayers, Filter, kBarriers[0]);
+            GenerateMipmaps(CommandBuffer, DstImage, Extent, MipLevels, ArrayLayers, Filter, kBarriers[0], MipRegions);
         }
 
-        CommandBuffer.End();
-        VulkanContext->ExecuteGraphicsCommands(CommandBuffer);
+        SubmitTextureUpload(*VulkanContext, CommandBuffer);
     }
 }
 
 FTexture2D::FTexture2D(const std::string& Filename, vk::Format InitialFormat, vk::Format FinalFormat,
                        vk::ImageCreateFlags Flags, bool bGenerateMipmaps, bool bFlipVertically)
-    : Base(nullptr, nullptr), _StagingBufferPool(Graphics::FStagingBufferPool::GetInstance())
+    : Base(nullptr, nullptr)
 {
     CreateTexture(GetAssetFullPath(EAssetType::kTexture, Filename),
                   InitialFormat, FinalFormat, Flags, bGenerateMipmaps, bFlipVertically);
@@ -829,7 +865,7 @@ FTexture2D::FTexture2D(const std::string& Filename, vk::Format InitialFormat, vk
 
 FTexture2D::FTexture2D(const std::byte* Source, vk::Extent2D Extent, vk::Format InitialFormat,
                        vk::Format FinalFormat, vk::ImageCreateFlags Flags, bool bGenerateMipmaps)
-    : Base(nullptr, nullptr), _StagingBufferPool(Graphics::FStagingBufferPool::GetInstance())
+    : Base(nullptr, nullptr)
 {
     CreateTexture(Source, Extent, InitialFormat, FinalFormat, Flags, bGenerateMipmaps);
 }
@@ -843,7 +879,7 @@ FTexture2D::FTexture2D(const VmaAllocationCreateInfo& AllocationCreateInfo, cons
 
 FTexture2D::FTexture2D(VmaAllocator Allocator, const VmaAllocationCreateInfo& AllocationCreateInfo, const std::string& Filename,
                        vk::Format InitialFormat, vk::Format FinalFormat, vk::ImageCreateFlags Flags, bool bGenerateMipmaps, bool bFlipVertically)
-    : Base(Allocator, &AllocationCreateInfo), _StagingBufferPool(Graphics::FStagingBufferPool::GetInstance())
+    : Base(Allocator, &AllocationCreateInfo)
 {
     CreateTexture(GetAssetFullPath(EAssetType::kTexture, Filename),
                   InitialFormat, FinalFormat, Flags, bGenerateMipmaps, bFlipVertically);
@@ -858,7 +894,7 @@ FTexture2D::FTexture2D(const VmaAllocationCreateInfo& AllocationCreateInfo, cons
 
 FTexture2D::FTexture2D(VmaAllocator Allocator, const VmaAllocationCreateInfo& AllocationCreateInfo, const std::byte* Source,
                        vk::Extent2D Extent, vk::Format InitialFormat, vk::Format FinalFormat, vk::ImageCreateFlags Flags, bool bGenerateMipmaps)
-    : Base(Allocator, &AllocationCreateInfo), _StagingBufferPool(Graphics::FStagingBufferPool::GetInstance())
+    : Base(Allocator, &AllocationCreateInfo)
 {
     CreateTexture(Source, Extent, InitialFormat, FinalFormat, Flags, bGenerateMipmaps);
 }
@@ -866,7 +902,6 @@ FTexture2D::FTexture2D(VmaAllocator Allocator, const VmaAllocationCreateInfo& Al
 FTexture2D::FTexture2D(FTexture2D&& Other) noexcept
     :
     Base(std::move(Other)),
-    _StagingBufferPool(std::exchange(Other._StagingBufferPool, nullptr)),
     _ImageExtent(std::exchange(Other._ImageExtent, {}))
 {
 }
@@ -876,8 +911,7 @@ FTexture2D& FTexture2D::operator=(FTexture2D&& Other) noexcept
     if (this != &Other)
     {
         Base::operator=(std::move(Other));
-        _StagingBufferPool = std::exchange(Other._StagingBufferPool, nullptr);
-        _ImageExtent       = std::exchange(Other._ImageExtent, {});
+        _ImageExtent = std::exchange(Other._ImageExtent, {});
     }
 
     return *this;
@@ -887,6 +921,8 @@ void FTexture2D::CreateTexture(const std::string& Filename, vk::Format InitialFo
                                vk::ImageCreateFlags Flags, bool bGenreteMipmaps, bool bFlipVertically)
 {
     FImageData ImageData = LoadImage(Filename.c_str(), 0, InitialFormat, bFlipVertically);
+    if (ImageData.Data.empty())
+        throw std::runtime_error("Cannot upload empty texture: " + Filename);
     vk::Extent2D Extent(ImageData.Extent.width, ImageData.Extent.height);
     CreateTexture(ImageData.Data.data(), Extent, InitialFormat, FinalFormat, Flags, bGenreteMipmaps);
 }
@@ -894,19 +930,10 @@ void FTexture2D::CreateTexture(const std::string& Filename, vk::Format InitialFo
 void FTexture2D::CreateTexture(const std::byte* Source, vk::Extent2D Extent, vk::Format InitialFormat,
                                vk::Format FinalFormat, vk::ImageCreateFlags Flags, bool bGenerateMipmaps)
 {
+    const vk::DeviceSize ImageSize = vk::DeviceSize(Extent.width) * Extent.height * Graphics::GetFormatInfo(InitialFormat).PixelSize;
+    CreateTextureFromData(Source, ImageSize, InitialFormat, FinalFormat, vk::ImageType::e2D, vk::ImageViewType::e2D,
+                          vk::Extent3D(Extent.width, Extent.height, 1), Flags, 1, bGenerateMipmaps);
     _ImageExtent = Extent;
-    vk::DeviceSize ImageSize = _ImageExtent.width * _ImageExtent.height * Graphics::GetFormatInfo(InitialFormat).PixelSize;
-
-    VmaAllocationCreateInfo StagingCreateInfo{ .usage = VMA_MEMORY_USAGE_CPU_TO_GPU };
-    VmaAllocationCreateInfo* AllocationCreateInfo = _Allocator ? &StagingCreateInfo : nullptr;
-
-    auto* StagingBuffer = _StagingBufferPool->AcquireBuffer(ImageSize, AllocationCreateInfo);
-    StagingBuffer->SubmitBufferData(0, 0, ImageSize, Source);
-
-    CreateTextureInternal(StagingBuffer, InitialFormat, FinalFormat, vk::ImageType::e2D, vk::ImageViewType::e2D,
-                          vk::Extent3D(_ImageExtent.width, _ImageExtent.height, 1), Flags, 1, bGenerateMipmaps);
-
-    _StagingBufferPool->ReleaseBuffer(StagingBuffer);
 }
 
 FTextureCube::FTextureCube(const std::string& Filename, vk::Format InitialFormat, vk::Format FinalFormat,
@@ -917,13 +944,13 @@ FTextureCube::FTextureCube(const std::string& Filename, vk::Format InitialFormat
 
 FTextureCube::FTextureCube(const std::byte* Sources, vk::Extent2D Extent, vk::Format InitialFormat,
                            vk::Format FinalFormat, vk::ImageCreateFlags Flags, bool bGenerateMipmaps)           
-    : Base(nullptr, nullptr), _StagingBufferPool(Graphics::FStagingBufferPool::GetInstance())
+    : Base(nullptr, nullptr)
 {
     CreateCubemap(Sources, Extent, InitialFormat, FinalFormat, Flags, bGenerateMipmaps);
 }
 
 FTextureCube::FTextureCube(vk::Extent2D Extent, vk::Format Format, vk::ImageCreateFlags Flags, vk::ImageUsageFlags Usage)
-    : Base(nullptr, nullptr), _StagingBufferPool(Graphics::FStagingBufferPool::GetInstance())
+    : Base(nullptr, nullptr)
 {
 }
 
@@ -938,7 +965,7 @@ FTextureCube::FTextureCube(const VmaAllocationCreateInfo& AllocationCreateInfo, 
 FTextureCube::FTextureCube(VmaAllocator Allocator, const VmaAllocationCreateInfo& AllocationCreateInfo,
                            const std::string& Filename, vk::Format InitialFormat, vk::Format FinalFormat,
                            vk::ImageCreateFlags Flags, bool bGenerateMipmaps, bool bFlipVertically, EPng16Transfer Png16Transfer)
-    : Base(Allocator, &AllocationCreateInfo), _StagingBufferPool(Graphics::FStagingBufferPool::GetInstance())
+    : Base(Allocator, &AllocationCreateInfo)
 {
     std::string FullPath = GetAssetFullPath(EAssetType::kTexture, Filename);
     if (std::filesystem::is_directory(FullPath))
@@ -974,7 +1001,6 @@ FTextureCube::FTextureCube(VmaAllocator Allocator, const VmaAllocationCreateInfo
 FTextureCube::FTextureCube(FTextureCube&& Other) noexcept
     :
     Base(std::move(Other)),
-    _StagingBufferPool(std::exchange(Other._StagingBufferPool, nullptr)),
     _ImageExtent(std::exchange(Other._ImageExtent, {}))
 {
 }
@@ -984,8 +1010,7 @@ FTextureCube& FTextureCube::operator=(FTextureCube&& Other) noexcept
     if (this != &Other)
     {
         Base::operator=(std::move(Other));
-        _StagingBufferPool = std::exchange(Other._StagingBufferPool, nullptr);
-        _ImageExtent       = std::exchange(Other._ImageExtent, {});
+        _ImageExtent = std::exchange(Other._ImageExtent, {});
     }
 
     return *this;
@@ -1000,32 +1025,23 @@ void FTextureCube::CreateCubemap(const std::string& Filename, vk::Format Initial
 
     if (!bIsDds && !bIsKmg && !bIsKtx)
     {
-        return;
+        throw std::runtime_error("Unsupported cubemap file: " + Filename);
     }
 
     gli::texture_cube TextureCube(gli::load(Filename));
     if (TextureCube.empty())
     {
-        NpgsCoreError("Failed to load compressed texture: \"{}\".", Filename);
-        return;
+        throw std::runtime_error("Failed to load compressed cubemap: " + Filename);
     }
 
     std::size_t   Size   = TextureCube.size();
     gli::extent2d Extent = TextureCube.extent();
-    _ImageExtent         = vk::Extent2D(Extent.x, Extent.y);
-
-    VmaAllocationCreateInfo StagingCreateInfo{ .usage = VMA_MEMORY_USAGE_CPU_TO_GPU };
-    VmaAllocationCreateInfo* AllocationCreateInfo = _Allocator ? &StagingCreateInfo : nullptr;
-
-    auto* StagingBuffer = _StagingBufferPool->AcquireBuffer(Size, AllocationCreateInfo);
-    StagingBuffer->SubmitBufferData(0, 0, Size, static_cast<const std::byte*>(TextureCube.data()));
-
     vk::ImageCreateFlags CubeFlags = Flags | vk::ImageCreateFlagBits::eCubeCompatible;
 
-    CreateTextureInternal(StagingBuffer, InitialFormat, FinalFormat, vk::ImageType::e2D, vk::ImageViewType::eCube,
-                          vk::Extent3D(_ImageExtent.width, _ImageExtent.height, 1), CubeFlags, 6, bGenerateMipmaps);
-
-    _StagingBufferPool->ReleaseBuffer(StagingBuffer);
+    CreateTextureFromData(static_cast<const std::byte*>(TextureCube.data()), Size, InitialFormat, FinalFormat,
+                          vk::ImageType::e2D, vk::ImageViewType::eCube, vk::Extent3D(Extent.x, Extent.y, 1),
+                          CubeFlags, 6, bGenerateMipmaps);
+    _ImageExtent = vk::Extent2D(Extent.x, Extent.y);
 }
 
 FTextureBase::FImageData FTextureCube::LoadPqPng(const std::string& Filename, bool bFlipVertically, bool bHasAlpha)
@@ -1115,13 +1131,6 @@ void FTextureCube::CreateCubemap(const std::array<std::string, 6>& Filenames, vk
                                vk::ComponentSwizzle::eIdentity, vk::ComponentSwizzle::eZero)
         : vk::ComponentMapping();
     const auto CubeFlags = Flags | vk::ImageCreateFlagBits::eCubeCompatible;
-    const auto Upload = [&](Graphics::FStagingBuffer& StagingBuffer)
-    {
-        StagingBuffer.SubmitBufferData(0, 0, CubemapData.size(), CubemapData.data());
-        CreateTextureInternal(&StagingBuffer, InitialFormat, FinalFormat, vk::ImageType::e2D, vk::ImageViewType::eCube,
-                              Extent, CubeFlags, Filenames.size(), bGenerateMipmaps, ViewComponents);
-    };
-
     if (bDecodePq)
     {
         // Cube upload waits for the GPU; free the one-off allocation instead of pooling it.
@@ -1133,15 +1142,15 @@ void FTextureCube::CreateCubemap(const std::array<std::string, 6>& Filenames, vk
             ? Graphics::FStagingBuffer(_Allocator, StagingCreateInfo,
                   vk::BufferCreateInfo({}, CubemapData.size(), vk::BufferUsageFlagBits::eTransferSrc))
             : Graphics::FStagingBuffer(CubemapData.size());
-        Upload(StagingBuffer);
+        CheckTextureUpload(StagingBuffer.SubmitBufferData(0, 0, CubemapData.size(), CubemapData.data()), "Write PQ cubemap staging data");
+        CreateTextureInternal(&StagingBuffer, InitialFormat, FinalFormat, vk::ImageType::e2D, vk::ImageViewType::eCube,
+                              Extent, CubeFlags, Filenames.size(), bGenerateMipmaps, ViewComponents);
     }
     else
     {
-        VmaAllocationCreateInfo StagingCreateInfo{ .usage = VMA_MEMORY_USAGE_CPU_TO_GPU };
-        auto Release = [this](Graphics::FStagingBuffer* Buffer) { _StagingBufferPool->ReleaseBuffer(Buffer); };
-        std::unique_ptr<Graphics::FStagingBuffer, decltype(Release)> StagingBuffer(
-            _StagingBufferPool->AcquireBuffer(CubemapData.size(), _Allocator ? &StagingCreateInfo : nullptr), Release);
-        Upload(*StagingBuffer);
+        CreateTextureFromData(CubemapData.data(), CubemapData.size(), InitialFormat, FinalFormat,
+                              vk::ImageType::e2D, vk::ImageViewType::eCube, Extent, CubeFlags,
+                              Filenames.size(), bGenerateMipmaps, ViewComponents);
     }
 
     _ImageExtent = vk::Extent2D(Extent.width, Extent.height);
@@ -1150,22 +1159,13 @@ void FTextureCube::CreateCubemap(const std::array<std::string, 6>& Filenames, vk
 void FTextureCube::CreateCubemap(const std::byte* Sources, vk::Extent2D Extent, vk::Format InitialFormat,
                                  vk::Format FinalFormat, vk::ImageCreateFlags Flags, bool bGenerateMipmaps)
 {
-    _ImageExtent = Extent;
-    vk::DeviceSize FaceSize  = Extent.width * Extent.height * Graphics::GetFormatInfo(InitialFormat).PixelSize;
-    vk::DeviceSize TotalSize = FaceSize * 6;
-
-    VmaAllocationCreateInfo StagingCreateInfo{ .usage = VMA_MEMORY_USAGE_CPU_TO_GPU };
-    VmaAllocationCreateInfo* AllocationCreateInfo = _Allocator ? &StagingCreateInfo : nullptr;
-
-    auto* StagingBuffer = _StagingBufferPool->AcquireBuffer(TotalSize, AllocationCreateInfo);
-    StagingBuffer->SubmitBufferData(0, 0, TotalSize, Sources);
+    const vk::DeviceSize FaceSize = vk::DeviceSize(Extent.width) * Extent.height * Graphics::GetFormatInfo(InitialFormat).PixelSize;
 
     vk::ImageCreateFlags CubeFlags = Flags | vk::ImageCreateFlagBits::eCubeCompatible;
 
-    CreateTextureInternal(StagingBuffer, InitialFormat, FinalFormat, vk::ImageType::e2D, vk::ImageViewType::eCube,
-                          vk::Extent3D(_ImageExtent.width, _ImageExtent.height, 1), CubeFlags, 6, bGenerateMipmaps);
-
-    _StagingBufferPool->ReleaseBuffer(StagingBuffer);
+    CreateTextureFromData(Sources, FaceSize * 6, InitialFormat, FinalFormat, vk::ImageType::e2D, vk::ImageViewType::eCube,
+                          vk::Extent3D(Extent.width, Extent.height, 1), CubeFlags, 6, bGenerateMipmaps);
+    _ImageExtent = Extent;
 }
 
 FRawTexture::FRawTexture(const VmaAllocationCreateInfo& AllocationCreateInfo, const std::string& Filename,
@@ -1195,14 +1195,14 @@ FRawTexture::FRawTexture(const VmaAllocationCreateInfo& AllocationCreateInfo, co
     if (!File.seekg(0).read(reinterpret_cast<char*>(Data.data()), Size))
         throw std::runtime_error("Cannot read raw texture: " + Path);
 
-    auto* Pool = Graphics::FStagingBufferPool::GetInstance();
-    auto Release = [Pool](Graphics::FStagingBuffer* Buffer) { Pool->ReleaseBuffer(Buffer); };
-    VmaAllocationCreateInfo StagingCreateInfo{ .usage = VMA_MEMORY_USAGE_CPU_TO_GPU };
-    std::unique_ptr<Graphics::FStagingBuffer, decltype(Release)> StagingBuffer(
-        Pool->AcquireBuffer(Data.size(), &StagingCreateInfo), Release);
-    StagingBuffer->SubmitBufferData(0, 0, Data.size(), Data.data());
-
-    CreateTextureInternal(StagingBuffer.get(), Format, Format, Type, ViewType, Extent, {}, 1, false);
+    try
+    {
+        CreateTextureFromData(Data.data(), Data.size(), Format, Format, Type, ViewType, Extent, {}, 1, false);
+    }
+    catch (const std::exception& Error)
+    {
+        throw std::runtime_error(std::format("Failed to upload raw texture {}: {}", Path, Error.what()));
+    }
 }
 
 _ASSET_END

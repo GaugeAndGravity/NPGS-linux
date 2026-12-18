@@ -545,7 +545,7 @@ FVulkanDeviceMemory::~FVulkanDeviceMemory()
 {
     if (_bHostingVma)
     {
-        if (_bPersistentlyMapped)
+        if (_bPersistentlyMapped && (_MappedDataMemory != nullptr || _MappedTargetMemory != nullptr))
         {
             vmaUnmapMemory(_Allocator, _Allocation);
         }
@@ -758,6 +758,11 @@ vk::Result FVulkanDeviceMemory::SubmitData(vk::DeviceSize MapOffset, vk::DeviceS
         {
             if (VkResult Result = vmaFlushAllocation(_Allocator, _Allocation, SubmitOffset, Size); Result != VK_SUCCESS)
             {
+                if (!_bPersistentlyMapped)
+                {
+                    vmaUnmapMemory(_Allocator, _Allocation);
+                    _MappedTargetMemory = nullptr;
+                }
                 NpgsCoreError("Failed to flush allocation: {}.", vk::to_string(static_cast<vk::Result>(Result)));
                 return static_cast<vk::Result>(Result);
             }
@@ -782,6 +787,7 @@ vk::Result FVulkanDeviceMemory::SubmitData(vk::DeviceSize MapOffset, vk::DeviceS
         if (_Allocator != nullptr && _Allocation != nullptr)
         {
             vmaUnmapMemory(_Allocator, _Allocation);
+            _MappedTargetMemory = nullptr;
             return vk::Result::eSuccess;
         }
         else
@@ -1926,10 +1932,19 @@ FVulkanBufferMemory::FVulkanBufferMemory(vk::Device Device, const vk::PhysicalDe
                                          const vk::BufferCreateInfo& BufferCreateInfo, vk::MemoryPropertyFlags MemoryPropertyFlags)
     : Base(std::make_unique<FVulkanBuffer>(Device, PhysicalDeviceMemoryProperties, BufferCreateInfo), nullptr)
 {
+    if (!_Resource->IsValid())
+    {
+        return;
+    }
+
     auto MemoryAllocateInfo = _Resource->CreateMemoryAllocateInfo(MemoryPropertyFlags);
     _Memory = std::make_unique<FVulkanDeviceMemory>(
         Device, PhysicalDeviceProperties, PhysicalDeviceMemoryProperties, MemoryAllocateInfo);
     _bMemoryBound = _Memory->IsValid() && (_Resource->BindMemory(*_Memory) == vk::Result::eSuccess);
+    if (!_bMemoryBound)
+    {
+        _Memory.reset();
+    }
 }
 
 FVulkanBufferMemory::FVulkanBufferMemory(const VmaAllocationCreateInfo& AllocationCreateInfo, const vk::BufferCreateInfo& BufferCreateInfo)
@@ -1940,6 +1955,11 @@ FVulkanBufferMemory::FVulkanBufferMemory(const VmaAllocationCreateInfo& Allocati
 FVulkanBufferMemory::FVulkanBufferMemory(VmaAllocator Allocator, const VmaAllocationCreateInfo& AllocationCreateInfo, const vk::BufferCreateInfo& BufferCreateInfo)
     : Base(std::make_unique<FVulkanBuffer>(Allocator, AllocationCreateInfo, BufferCreateInfo), nullptr)
 {
+    if (!_Resource->IsValid())
+    {
+        return;
+    }
+
     auto& AllocationInfo = _Resource->GetAllocationInfo();
     _Memory = std::make_unique<FVulkanDeviceMemory>(
         _Resource->GetAllocator(), _Resource->GetAllocation(), AllocationInfo, AllocationInfo.deviceMemory);
@@ -1959,10 +1979,19 @@ FVulkanImageMemory::FVulkanImageMemory(vk::Device Device, const vk::PhysicalDevi
                                        const vk::ImageCreateInfo& ImageCreateInfo, vk::MemoryPropertyFlags MemoryPropertyFlags)
     : Base(std::make_unique<FVulkanImage>(Device, PhysicalDeviceMemoryProperties, ImageCreateInfo), nullptr)
 {
+    if (!_Resource->IsValid())
+    {
+        return;
+    }
+
     auto MemoryAllocateInfo = _Resource->CreateMemoryAllocateInfo(MemoryPropertyFlags);
     _Memory = std::make_unique<FVulkanDeviceMemory>(
         Device, PhysicalDeviceProperties, PhysicalDeviceMemoryProperties, MemoryAllocateInfo);
     _bMemoryBound = _Memory->IsValid() && (_Resource->BindMemory(*_Memory) == vk::Result::eSuccess);
+    if (!_bMemoryBound)
+    {
+        _Memory.reset();
+    }
 }
 
 FVulkanImageMemory::FVulkanImageMemory(const VmaAllocationCreateInfo& AllocationCreateInfo, const vk::ImageCreateInfo& ImageCreateInfo)
@@ -1973,6 +2002,11 @@ FVulkanImageMemory::FVulkanImageMemory(const VmaAllocationCreateInfo& Allocation
 FVulkanImageMemory::FVulkanImageMemory(VmaAllocator Allocator, const VmaAllocationCreateInfo& AllocationCreateInfo, const vk::ImageCreateInfo& ImageCreateInfo)
     : Base(std::make_unique<FVulkanImage>(Allocator, AllocationCreateInfo, ImageCreateInfo), nullptr)
 {
+    if (!_Resource->IsValid())
+    {
+        return;
+    }
+
     auto& AllocationInfo = _Resource->GetAllocationInfo();
     _Memory = std::make_unique<FVulkanDeviceMemory>(
         _Resource->GetAllocator(), _Resource->GetAllocation(), AllocationInfo, AllocationInfo.deviceMemory);

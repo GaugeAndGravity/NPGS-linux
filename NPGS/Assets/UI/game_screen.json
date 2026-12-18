@@ -58,14 +58,6 @@
       }
     },
     {
-      "type": "CelestialInfoPanel",
-      "name": "celestialInfoPanel",
-      "properties": {
-        "anchor": "MiddleRight",
-        "margin": [ 0.0, 0.0 ]
-      }
-    },
-    {
       "type": "CinematicInfoPanel_Top",
       "name": "topCinematicInfo",
       "properties": {
@@ -82,12 +74,48 @@
       }
     },
     {
-      "type": "TimeControlPanel",
-      "name": "timeControlPanel",
+      "type": "VBox",
       "properties": {
         "anchor": "TopRight",
-        "margin": [ 20.0, 20.0 ]
-      }
+        "margin": [ 20.0, 20.0 ],
+        "width": { "type": "Content" },
+        "height": { "type": "Content" },
+        "padding": 8.0,
+        "blockInput": false
+      },
+      "children": [
+        {
+          "type": "VBox",
+          "name": "topRightStack",
+          "properties": {
+            "width": { "type": "Content" },
+            "height": { "type": "Content" },
+            "padding": 8.0,
+            "alignH": "End",
+            "blockInput": false
+          },
+          "children": [
+            {
+              "type": "TimeControlPanel",
+              "name": "timeControlPanel",
+              "properties": {
+                "width": { "type": "Content" },
+                "height": { "type": "Content" },
+                "alignH": "End"
+              }
+            }
+          ]
+        },
+        {
+          "type": "CelestialInfoPanel",
+          "name": "celestialInfoPanel",
+          "properties": {
+            "width": { "type": "Content" },
+            "height": { "type": "Content" },
+            "alignH": "End"
+          }
+        }
+      ]
     },
     {
       "type": "LogPanel",

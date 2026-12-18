@@ -1,9 +1,17 @@
 #version 450
 #pragma shader_stage(fragment)
 
-#include "Common/LinearSrgb.glsl"
+#include "Common/ColorTransfer.glsl"
+#include "Common/SceneRgbStorage.glsl"
 
 layout(location = 0) out vec4 FragColor;
+
+layout(push_constant) uniform PushConstants
+{
+    float Exposure;
+    float BloomStrength;
+    uint  OutputMode;
+};
 
 layout(set = 0, binding = 0) uniform GameArgs
 {
@@ -11,17 +19,6 @@ layout(set = 0, binding = 0) uniform GameArgs
 };
 
 layout(set = 1, binding = 0) uniform sampler2D iBloomTexs[2];
-
-vec3 Saturate(vec3 x)
-{
-    return clamp(x, vec3(0.0), vec3(1.0));
-}
-
-vec3 LinearToSrgb(vec3 Color)
-{
-    return mix(1.055 * pow(Color, vec3(1.0 / 2.4)) - 0.055, 12.92 * Color,
-               lessThanEqual(Color, vec3(0.0031308)));
-}
 
 vec4 Cubic(float x)
 {
@@ -118,30 +115,48 @@ void main()
 {
     vec2 FragUv = gl_FragCoord.xy / iResolution;
     vec3 Color  = ColorFetch(FragUv);
-    Color += GetBloom(FragUv) * 0.08;
+    Color += GetBloom(FragUv) * BloomStrength;
 
-    // Compress chromaticity toward the neutral axis at constant luminance so
-    // negative channels reach the non-negative boundary before the tone curve.
-    if (any(lessThan(Color, vec3(0.0))))
+    if (OutputMode == kDisplayOutputSdr)
     {
-        // Per-channel scene attenuation can give an out-of-gamut color nonpositive Y.
-        float Luma  = max(dot(Color, kLinearRgbLuma), 0.0);
-        float Scale = Luma / (Luma - min(Color.r, min(Color.g, Color.b)));
-        Color = max(Luma + Scale * (Color - Luma), vec3(0.0));
+        Color *= Exposure;
+
+        // Compress chromaticity toward the neutral axis at constant luminance so
+        // negative channels reach the non-negative boundary before the tone curve.
+        if (any(lessThan(Color, vec3(0.0))))
+        {
+            // Per-channel scene attenuation can give an out-of-gamut color nonpositive Y.
+            float Luma  = max(dot(Color, kLinearRgbLuma), 0.0);
+            float Scale = Luma / (Luma - min(Color.r, min(Color.g, Color.b)));
+            Color = max(Luma + Scale * (Color - Luma), vec3(0.0));
+        }
+
+        // Recheck CameraOpticsSettings.h's exposure bound if the SDR power
+        // curve exponent or Bloom reconstruction weights change.
+        Color = pow(Color, vec3(1.5));
+        Color = Color / (1.0 + Color);
+        Color = pow(Color, vec3(1.0 / 1.5));
+
+        Color = mix(Color, Color * Color * (3.0 - 2.0 * Color), vec3(1.0));
+        Color = pow(Color, vec3(1.3, 1.20, 1.0));
+
+        Color = Saturate(Color);
+
+        Color = pow(Color, vec3(0.7));
+
+        // The presentation attachment is UNORM, so encode once in this pass.
+        FragColor = vec4(LinearToSrgb(Color), 1.0);
+        return;
     }
 
-    // Tonemapping and color grading
-    Color = pow(Color, vec3(1.5));
-    Color = Color / (1.0 + Color);
-    Color = pow(Color, vec3(1.0 / 1.5));
-    
-    Color = mix(Color, Color * Color * (3.0 - 2.0 * Color), vec3(1.0));
-    Color = pow(Color, vec3(1.3, 1.20, 1.0));
-    
-    Color = Saturate(Color);
-    
-    Color = pow(Color, vec3(0.7));
+    if (OutputMode == kDisplayOutputScRgb)
+    {
+        // scRGB stores exposed, signed display-linear RGB in 80-nit units.
+        Color *= Exposure;
+        Color *= kReferenceWhiteNits / kScrgbWhiteNits;
+    }
 
-    // The presentation attachment is UNORM, so encode once in this pass.
-    FragColor = vec4(LinearToSrgb(Color), 1.0);
+    // HDR10 stores unexposed reference-white scene RGB and applies exposure at
+    // presentation. Both HDR attachments keep signed values up to finite FP16.
+    FragColor = vec4(clamp(Color, vec3(-kFp16Max), vec3(kFp16Max)), 1.0);
 }

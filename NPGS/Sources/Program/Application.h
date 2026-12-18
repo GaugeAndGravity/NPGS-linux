@@ -17,6 +17,7 @@
 #include "Engine/Core/Runtime/Graphics/Vulkan/Wrappers.h"
 #include "Engine/Core/Runtime/Graphics/Vulkan/VulkanUIRenderer.h"
 
+#include "Engine/Core/System/CameraOpticsSettings.h"
 #include "Engine/Core/System/Spatial/Camera.h"
 #include "Engine/Core/System/ScrollSettings.h"
 #include "Engine/Core/System/UI/neural_ui.h" 
@@ -57,6 +58,7 @@ public:
     void MeasureFrames(FFrameMeasurement& Measurement, const std::filesystem::path& Output);
     void Terminate();
     void Command(const std::string& command);
+    FCameraOpticsSettings& GetCameraOpticsSettings() { return _CameraOptics; }
 private:
     template<bool Measure>
     std::uint64_t ExecuteRender(std::uint64_t maxFrames, bool smokeResize, FFrameMeasurement* Measurement);
@@ -65,7 +67,7 @@ private:
     void SetCursorMode(bool disabled);
     bool WaitForDrawableFramebuffer(bool wait = true);
     void CheckFramebufferPixelLimit() const;
-    void RebuildSwapchain();
+    bool RebuildSwapchain();
     void ProcessInput();
     void update();
     void RenderDebugUI();
@@ -119,6 +121,7 @@ private:
     bool m_is_rkkv_button_active;
 
     float s_GeodesicThrust = 1.5f;
+    FCameraOpticsSettings _CameraOptics;
     System::FScrollSettings _ScrollSettings;
     std::unique_ptr<System::Spatial::FCamera> _FreeCamera;
     glm::vec3 LastCameraWorldPos = glm::vec3(0.0f); // 用于记录上一帧位置

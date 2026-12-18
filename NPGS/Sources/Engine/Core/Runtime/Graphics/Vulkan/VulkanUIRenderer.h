@@ -19,15 +19,15 @@ public:
     FVulkanUIRenderer();
     ~FVulkanUIRenderer();
 
-    // Uses dynamic rendering into the context's swapchain color format.
-    bool Initialize(GLFWwindow* window);
+    // Uses dynamic rendering into the caller's UI color attachment format,
+    // which stays fixed until Shutdown. Initialize does not reconfigure it.
+    bool Initialize(GLFWwindow* window, vk::Format colorAttachmentFormat);
     void Shutdown();
 
     void BeginFrame();
     void EndFrame();
     void Render(vk::CommandBuffer commandBuffer);
 
-    void Resize(uint32_t width, uint32_t height);
 
     ImTextureID AddTexture(vk::ImageView imageView, vk::ImageLayout layout);
 
@@ -46,7 +46,6 @@ private:
     bool _glfwInitialized = false;
     bool _vulkanInitialized = false;
     ImGuiContext* _imguiContext = nullptr;
-    uint32_t _imageCount = 0;
     VkFormat _colorAttachmentFormat = VK_FORMAT_UNDEFINED;
     ImTextureID _blurTexture = 0; // Only this explicitly transferred ID is owned.
     System::UI::FUIFontTextureLimits _fontTextureLimits{};

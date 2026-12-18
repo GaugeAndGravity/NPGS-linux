@@ -16,7 +16,7 @@
 - 修正天空盒的红蓝移颜色：用基于 CIE 1931 黑体色温的 3D 查找表，避免恒星在频移后出现不自然的绿紫色带。
 - 支持 RGB16 和 RGBA16 HDR 天空盒：PQ 编码保留亮星的强度差异，RGBA16 的 A 通道记录 Hα 星云亮度，支持单独计算谱线频移。
 - 天空盒根据引力透镜变形后的采样范围选择 mipmap 级别，减少爱因斯坦环内的星空闪烁。
-- 相比上游，体积合成、时域抗锯齿和 Bloom 在线性 HDR 空间计算，扩大了渲染管线的光照动态范围；最终经色调映射输出 SDR sRGB。
+- 相比上游，体积合成、时域抗锯齿和 Bloom 在线性 HDR 空间计算；支持色调映射后的 SDR sRGB 输出，以及 scRGB 和 HDR10 输出。
 
 本 fork 的默认天空盒使用 [2MASS](https://irsa.ipac.caltech.edu/Missions/2mass.html) 和 Hα 巡天观测数据，通过 [GR-raytracing](https://gitea.phy-yingjie.wang/wyj/GR-raytracing) 制作。
 
@@ -27,8 +27,7 @@
 ## 环境
 
 - Linux、Wayland 会话、支持 Wayland 的 GLFW ≥ 3.4。
-- Vulkan ≥ 1.4；同一队列族提供 graphics、compute 与 present。
-- SDR surface：`R8G8B8A8_UNORM` 或 `B8G8R8A8_UNORM`，搭配 `SRGB_NONLINEAR`。
+- 支持 Vulkan ≥ 1.4 的显卡驱动。
 - CMake ≥ 3.28、Ninja、C++23 编译器与标准库、Vulkan 着色器工具。
 - Fontconfig 与覆盖所用语言的系统字体，中文推荐 Noto CJK。
 

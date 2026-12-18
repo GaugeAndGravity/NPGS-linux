@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "Engine/Core/Base/Config/EngineConfig.h"
 #include "Engine/Core/Runtime/AssetLoaders/GetAssetFullPath.h"
 #include "Engine/Core/System/UI/SystemFonts.h"
 #include "Engine/Core/System/UI/ui_framework.h"
@@ -78,7 +79,7 @@ FVulkanUIRenderer::~FVulkanUIRenderer()
     Shutdown();
 }
 
-bool FVulkanUIRenderer::Initialize(GLFWwindow* window)
+bool FVulkanUIRenderer::Initialize(GLFWwindow* window, vk::Format colorAttachmentFormat)
 {
     if (_initialized) return true;
     if (!window)
@@ -106,7 +107,6 @@ bool FVulkanUIRenderer::Initialize(GLFWwindow* window)
             throw std::runtime_error("Failed to initialize ImGui GLFW backend");
         _glfwInitialized = true;
 
-        _imageCount = _context->GetSwapchainImageCount();
         ImGui_ImplVulkan_InitInfo Info{};
         Info.ApiVersion = VK_API_VERSION_1_4;
         Info.Instance = _context->GetInstance();
@@ -115,14 +115,16 @@ bool FVulkanUIRenderer::Initialize(GLFWwindow* window)
         Info.QueueFamily = _context->GetGraphicsQueueFamilyIndex();
         Info.Queue = _context->GetGraphicsQueue();
         Info.DescriptorPool = _descriptorPool;
-        _colorAttachmentFormat = static_cast<VkFormat>(_context->GetSwapchainCreateInfo().imageFormat);
+        _colorAttachmentFormat = static_cast<VkFormat>(colorAttachmentFormat);
         Info.UseDynamicRendering = true;
         Info.PipelineInfoMain.PipelineRenderingCreateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
         Info.PipelineInfoMain.PipelineRenderingCreateInfo.colorAttachmentCount = 1;
         // The backend retains this pointer beyond Init(), so use member storage.
         Info.PipelineInfoMain.PipelineRenderingCreateInfo.pColorAttachmentFormats = &_colorAttachmentFormat;
-        Info.MinImageCount = std::max(2u, _imageCount);
-        Info.ImageCount = _imageCount;
+        // ImGui's upload ring follows submitted frames, not WSI images. The
+        // negotiated swapchain image count can change when switching modes.
+        Info.MinImageCount = 2;
+        Info.ImageCount = std::max(Info.MinImageCount, Config::Graphics::kMaxFrameInFlight);
         Info.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
         Info.CheckVkResultFn = [](VkResult Result)
         {
@@ -130,8 +132,6 @@ bool FVulkanUIRenderer::Initialize(GLFWwindow* window)
                 throw std::runtime_error("ImGui Vulkan backend failed with VkResult " +
                                          std::to_string(static_cast<int>(Result)));
         };
-        if (_imageCount < 2)
-            throw std::runtime_error("ImGui Vulkan backend requires at least two swapchain images");
         if (!ImGui_ImplVulkan_Init(&Info))
             throw std::runtime_error("Failed to initialize ImGui Vulkan backend");
         _vulkanInitialized = true;
@@ -152,13 +152,19 @@ bool FVulkanUIRenderer::Initialize(GLFWwindow* window)
 
 void FVulkanUIRenderer::Shutdown()
 {
-    if (_vulkanInitialized)
-        _context->WaitIdle();
     if (_imguiContext)
         ImGui::SetCurrentContext(_imguiContext);
+    // ImGui_ImplVulkan_Init registers the backend before creating pipeline
+    // objects, and CheckVkResultFn can throw after that point. Query the
+    // registered state so partial initialization is still shut down through
+    // the official backend before DestroyContext checks the backend is gone.
+    const bool VulkanBackendRegistered =
+        _imguiContext && ImGui::GetIO().BackendRendererUserData != nullptr;
+    if (_vulkanInitialized || VulkanBackendRegistered)
+        _context->WaitIdle();
     // WaitIdle above retires all uses; RemoveTexture needs the live backend/pool.
     SetBlurTexture(0);
-    if (_vulkanInitialized)
+    if (VulkanBackendRegistered)
         ImGui_ImplVulkan_Shutdown();
     if (_glfwInitialized)
         ImGui_ImplGlfw_Shutdown();
@@ -198,21 +204,6 @@ void FVulkanUIRenderer::Render(vk::CommandBuffer commandBuffer)
         // On the application's render thread, before its frame submit. The
         // official backend owns texture uploads, queue waits and retirement.
         ImGui_ImplVulkan_RenderDrawData(DrawData, commandBuffer);
-    }
-}
-
-void FVulkanUIRenderer::Resize(uint32_t width, uint32_t height)
-{
-    (void)width;
-    (void)height;
-    if (!_initialized) return;
-    const uint32_t ImageCount = _context->GetSwapchainImageCount();
-    if (ImageCount != _imageCount)
-    {
-        if (ImageCount < 2)
-            throw std::runtime_error("ImGui Vulkan backend requires at least two swapchain images");
-        ImGui_ImplVulkan_SetMinImageCount(ImageCount);
-        _imageCount = ImageCount;
     }
 }
 

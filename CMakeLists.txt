@@ -147,6 +147,26 @@ if(BUILD_TESTING)
         set_tests_properties(npgs-imgui-cjk PROPERTIES LABELS "cpu;ui" TIMEOUT 30 SKIP_RETURN_CODE 77)
         set_tests_properties(npgs-imgui-fonts PROPERTIES LABELS "cpu;ui" TIMEOUT 30)
 
+        add_executable(npgs-ui-hide-test tests/test_ui_hide.cpp
+            NPGS/Sources/Engine/Core/Runtime/AssetLoaders/GetAssetFullPath.cpp
+            NPGS/Sources/Engine/Core/System/UI/I18n/I18nManager.cpp
+            NPGS/Sources/Engine/Core/System/UI/components/GlobalTooltip.cpp
+            NPGS/Sources/Engine/Core/System/UI/components/HackerTextHelper.cpp
+            NPGS/Sources/Engine/Core/System/UI/components/InputField.cpp
+            NPGS/Sources/Engine/Core/System/UI/components/TechBorderPanel.cpp
+            NPGS/Sources/Engine/Core/System/UI/components/TechButton.cpp
+            NPGS/Sources/Engine/Core/System/UI/components/TechInteractivePanel.cpp
+            NPGS/Sources/Engine/Core/System/UI/components/TechText.cpp
+            NPGS/Sources/Engine/Core/System/UI/ui_framework.cpp
+            NPGS/Sources/Engine/Utils/Logger.cpp)
+        target_include_directories(npgs-ui-hide-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/NPGS/Sources")
+        target_link_libraries(npgs-ui-hide-test PRIVATE
+            "${_imgui_target}" nlohmann_json::nlohmann_json spdlog::spdlog)
+        add_test(NAME npgs-ui-hide COMMAND npgs-ui-hide-test)
+        set_tests_properties(npgs-ui-hide PROPERTIES
+            LABELS "cpu;ui" TIMEOUT 30
+            ENVIRONMENT "NPGS_ASSET_DIR=${CMAKE_CURRENT_SOURCE_DIR}/NPGS/Assets")
+
         add_executable(npgs-locale-test tests/test_locale.cpp
             NPGS/Sources/Engine/Core/Runtime/AssetLoaders/GetAssetFullPath.cpp
             NPGS/Sources/Engine/Core/System/UI/I18n/I18nManager.cpp)

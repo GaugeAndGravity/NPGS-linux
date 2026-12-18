@@ -4,7 +4,7 @@
 
 ## 启动与菜单
 
-在已登录的 Wayland 会话中运行：
+运行需要 Wayland 会话和支持 Vulkan 1.4 的显卡驱动。在桌面会话中启动：
 
 ```sh
 ./build/release/bin/npgs
@@ -39,6 +39,8 @@ LC_ALL=zh_CN.UTF-8 LANGUAGE= ./build/release/bin/npgs
 | `--validation` | 启用已安装的 Khronos Vulkan validation layer |
 
 带值参数使用空格分隔，例如 `--width 960`。退出码：`0` 为正常完成，`2` 为参数错误，`1` 为启动或渲染异常。
+
+Gentoo 上可安装 `media-libs/vulkan-layers` 以使用 `--validation`。
 
 ## 吸积盘与参数
 
@@ -91,6 +93,29 @@ LC_ALL=zh_CN.UTF-8 LANGUAGE= ./build/release/bin/npgs
 
 该百分比按 GLFW 滚轮单位计算，增大倍率为 `(1 + 百分比 / 100)^滚轮偏移`，反向使用倒数倍率，因此来回滚动可以恢复原值。设备与桌面设置可能使物理滚动一格产生非整数单位：例如一格为 1.5 单位时，20% 对应约 1.3145 倍，改为 5% 则约为 1.0759 倍。设为 0 可禁用场景中的滚轮调整，不影响 UI 列表滚动。
 
+### 相机面板
+
+在游戏内右上角的时间控件下方，点击“相机”可独立展开或收起面板。视场角和相机平滑也在这里调整；物理参数仍在“管理 / 网络”终端的 `CUSTOM` 设置页。
+
+- **曝光倍数**控制场景亮度，默认 `1`，不影响 UI 亮度。向左或向右按住滑条会持续调暗或调亮，松手后滑块回中；也可以直接输入数值。
+- **泛光倍数**控制亮物周围的光晕强度。默认 `1`，设为 `0` 可关闭泛光，最大为 `4`。SDR 和 HDR 都可调整。
+- **显示**只列出启动时检测到的 `SDR`、`scRGB` 和 `HDR10` 选项。启动时优先使用 `scRGB`，其次是 `HDR10`，最后是 `SDR`。两种 HDR 都可用时，可直接切换。更改系统 HDR 设置后，请重新启动 NPGS。
+
+#### 不同桌面的 HDR 显示
+
+即使曝光不变，切换 `scRGB` 和 `HDR10` 也可能改变屏幕上的亮度和亮晕。下表描述各模式可用时的屏幕显示行为，以所列桌面版本开启 HDR、使用 Mesa 26.2.7 或 26.3.0 为例。
+
+| 桌面或合成器 | scRGB | HDR10 |
+| --- | --- | --- |
+| [Hyprland 0.57.2](https://github.com/hyprwm/Hyprland/blob/v0.57.2/src/render/Renderer.cpp#L2177-L2208) | 原亮度 | 曲线压缩、峰值截断 |
+| [KDE Plasma 6.7（KWin）](https://github.com/KDE/kwin/blob/c1f623739f4e819d291b1ddda50d5a57674a54f5/src/core/colorpipeline.cpp#L41-L94) | 整体缩放、峰值截断 | 整体缩放、曲线压缩、峰值截断 |
+| [GNOME 50（Mutter）](https://github.com/GNOME/mutter/blob/95b1e7cf4d6055387f9e3251340b2189c8623273/clutter/clutter/clutter-color-state-params.c#L563-L585) | 整体缩放 | 原亮度 |
+| [Sway 1.12（wlroots 0.20）](https://gitlab.freedesktop.org/wlroots/wlroots/-/blob/0.20.0/types/scene/wlr_scene.c#L1526-1548) | 整体缩放 | 原亮度 |
+
+**原亮度**指合成器在默认设置下基本保留应用提交的亮度。**整体缩放**指按桌面参考白调整整幅画面，暗部和亮部都按同一比例变化；参考白相同时无需缩放。**曲线压缩**是否触发取决于内容声明的峰值、显示输出峰值和桌面设置；触发后，输出峰值以下也有一段亮度会被压低，具体范围由曲线决定。**峰值截断**将仍超出输出峰值的亮部限制在上限。
+
+使用 [Mesa 26.2.7](https://gitlab.freedesktop.org/mesa/mesa/-/blob/mesa-26.2.7/src/vulkan/wsi/wsi_common_wayland.c#L1142-1156) 或 [26.3.0](https://gitlab.freedesktop.org/mesa/mesa/-/blob/mesa-26.3.0/src/vulkan/wsi/wsi_common_wayland.c#L1158-1174) 时，上述 GNOME 和 Sway 版本通常提供 HDR10，不提供 scRGB。
+
 ### 测地线位置命令
 
 在 UI 命令输入区域使用：
@@ -103,7 +128,7 @@ LC_ALL=zh_CN.UTF-8 LANGUAGE= ./build/release/bin/npgs
 
 ## 字体
 
-程序通过 Fontconfig 匹配 `sans-serif regular` 主字体，实际文件由系统字体配置决定。中文与 UI 符号的缺字由 Fontconfig 排序得到的系统字体补齐。中文推荐安装 Noto CJK；Gentoo 包名为 `media-fonts/noto-cjk`。
+程序通过 Fontconfig 匹配 `sans-serif regular` 主字体，实际文件由系统字体配置决定。中文与 UI 符号的缺字由 Fontconfig 排序得到的系统字体补齐。中文推荐安装 Noto CJK：Gentoo 为 `media-fonts/noto-cjk`，Debian / Ubuntu 为 `fonts-noto-cjk`，Fedora 为 `google-noto-sans-cjk-fonts`，Arch Linux 为 `noto-fonts-cjk`。
 
 Dear ImGui 使用官方动态字体机制按需加载字形，由官方 Vulkan backend 处理纹理创建、更新与退休。栅格密度随实际 framebuffer scale 调整，字符覆盖取决于已安装的字体。
 
@@ -139,14 +164,14 @@ HDR 图的各通道都使用 SMPTE ST 2084（PQ）编码。程序根据 PNG 的�
 
 显式设置的 XDG 目录需为绝对路径。
 
-批量截图保存为 `.hdr`（Radiance RGBE），记录加 Bloom 前的场景线性颜色，不套用屏幕的色调映射。文件不声明原色，读取时应按**线性 sRGB / D65** 解读 RGB 数值。RGBE 无法存储负分量：含负 RGB 分量的像素在 CIE $Y>0$ 时沿等亮度方向向灰色压缩，在 $Y\le0$ 时写为黑色。
+批量截图会为各取景任务重新渲染 `3840×2160` 场景并保存为 `.hdr`（Radiance RGBE）。图像记录场景线性颜色，不应用 Bloom、相机曝光或屏幕输出转换。文件不声明原色，读取时应按**线性 sRGB / D65** 解读 RGB 数值。RGBE 无法存储负分量：含负 RGB 分量的像素在 CIE $Y>0$ 时沿等亮度方向向灰色压缩，在 $Y\le0$ 时写为黑色。
 
 `1.0` 不是导出上限。大于 `1.0` 的场景线性分量不会单独触发压缩，但同一像素有负分量时会随整个像素一起映射。这些值不表示 PQ 码值或显示器亮度。
 
 ## 常见问题
 
 - **GLFW 初始化失败**：核对当前 Wayland 会话、`WAYLAND_DISPLAY`、`XDG_RUNTIME_DIR`，以及 GLFW 的 Wayland 后端。
-- **Vulkan 设备或格式不可用**：核对驱动、Vulkan 1.4、统一 graphics / compute / present 队列族，以及[支持的 surface 格式](build.md#平台与工具)。
+- **Vulkan 设备或格式不可用**：先确认正在使用 Wayland 会话，并已安装支持 Vulkan 1.4 的显卡驱动。Gentoo 上使用 Mesa 时启用 `media-libs/mesa[vulkan]` 并配置对应的 `VIDEO_CARDS`；使用 NVIDIA 专有驱动时安装与内核模块匹配的 `x11-drivers/nvidia-drivers`。如果仍无法启动，反馈时请附上启动日志。
 - **资源加载失败**：核对 `share/npgs/Assets/` 布局与 `NPGS_ASSET_DIR`。重新构建或安装后，用对应的完整 `Assets` 树更新自定义资源目录。
 - **中文或符号缺字**：安装相应语言字体，或用 `NPGS_FONT` 选择覆盖所需字符的字体。
 - **图片盘不可见**：调小内半径（默认 200），再用 `O` 选择图片盘。

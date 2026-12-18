@@ -36,6 +36,7 @@
 #include <chrono>
 #include <fstream>
 #include <sstream>
+#include <utility>
 #ifndef GLM_ENABLE_EXPERIMENTAL
 #define GLM_ENABLE_EXPERIMENTAL
 #endif
@@ -125,37 +126,56 @@ std::filesystem::path GetUserStateDirectory()
     return root;
 }
 
-vk::Format SelectSceneColorFormat(vk::Format format, vk::ColorSpaceKHR colorSpace)
-{
-    if ((format != vk::Format::eR8G8B8A8Unorm && format != vk::Format::eB8G8R8A8Unorm) ||
-        colorSpace != vk::ColorSpaceKHR::eSrgbNonlinear)
-    {
-        throw std::runtime_error("Unsupported presentation color path: " + vk::to_string(format) +
-            " / " + vk::to_string(colorSpace) +
-            "; expected RGBA8/BGRA8 UNORM with SRGB_NONLINEAR.");
-    }
-    return format;
-}
+using Npgs::EDisplayOutput;
 
-void ValidateUnchangedSceneFormat(vk::Format expectedFormat, vk::ColorSpaceKHR expectedColorSpace,
-                                 vk::Format format, vk::ColorSpaceKHR colorSpace)
+EDisplayOutput DisplayOutput(vk::ColorSpaceKHR colorSpace)
 {
-    if (format != expectedFormat || colorSpace != expectedColorSpace)
+    switch (colorSpace)
     {
-        throw std::runtime_error("Swapchain format/color space changed from " +
-            vk::to_string(expectedFormat) + " / " + vk::to_string(expectedColorSpace) + " to " +
-            vk::to_string(format) + " / " + vk::to_string(colorSpace) +
-            "; format-changing resize requires an ImGui pipeline rebuild and is not implemented.");
+    case vk::ColorSpaceKHR::eSrgbNonlinear: return EDisplayOutput::kSdr;
+    case vk::ColorSpaceKHR::eExtendedSrgbLinearEXT: return EDisplayOutput::kScRgb;
+    case vk::ColorSpaceKHR::eHdr10St2084EXT: return EDisplayOutput::kHdr10;
+    default: throw std::runtime_error("Unsupported presentation color space: " + vk::to_string(colorSpace));
     }
 }
 
-const vk::FormatFeatureFlags kSceneColorFeatures =
-    vk::FormatFeatureFlagBits::eColorAttachment | vk::FormatFeatureFlagBits::eColorAttachmentBlend |
-    vk::FormatFeatureFlagBits::eSampledImage | vk::FormatFeatureFlagBits::eSampledImageFilterLinear |
-    vk::FormatFeatureFlagBits::eTransferSrc | vk::FormatFeatureFlagBits::eTransferDst |
-    vk::FormatFeatureFlagBits::eBlitSrc;
+vk::ColorSpaceKHR PresentationColorSpace(EDisplayOutput output)
+{
+    switch (output)
+    {
+    case EDisplayOutput::kSdr:   return vk::ColorSpaceKHR::eSrgbNonlinear;
+    case EDisplayOutput::kScRgb: return vk::ColorSpaceKHR::eExtendedSrgbLinearEXT;
+    case EDisplayOutput::kHdr10: return vk::ColorSpaceKHR::eHdr10St2084EXT;
+    }
+    std::unreachable();
+}
 
-const vk::FormatFeatureFlags kUIBlurFeatures =
+// Keep field order identical to the GLSL PushConstants blocks.
+struct FBlendArgs
+{
+    float Exposure;
+    float BloomStrength;
+    EDisplayOutput OutputMode;
+};
+static_assert(sizeof(FBlendArgs) == 12);
+static_assert(offsetof(FBlendArgs, Exposure) == 0);
+static_assert(offsetof(FBlendArgs, BloomStrength) == 4);
+static_assert(offsetof(FBlendArgs, OutputMode) == 8);
+
+struct FHdrShaderArgs
+{
+    float Exposure;
+    EDisplayOutput OutputMode;
+};
+static_assert(sizeof(FHdrShaderArgs) == 8);
+static_assert(offsetof(FHdrShaderArgs, Exposure) == 0);
+static_assert(offsetof(FHdrShaderArgs, OutputMode) == 4);
+
+constexpr auto kHdrSceneFormat = vk::Format::eR16G16B16A16Sfloat;
+// Wait for window events between WSI retries instead of busy polling.
+constexpr double kWsiRetryWaitSeconds = 0.1;
+
+constexpr auto kUIBlurFeatures =
     vk::FormatFeatureFlagBits::eColorAttachment | vk::FormatFeatureFlagBits::eSampledImage |
     vk::FormatFeatureFlagBits::eSampledImageFilterLinear | vk::FormatFeatureFlagBits::eTransferSrc |
     vk::FormatFeatureFlagBits::eTransferDst | vk::FormatFeatureFlagBits::eBlitSrc |
@@ -178,6 +198,11 @@ void CheckVulkanResult(vk::Result result, const char* operation)
     {
         throw std::runtime_error(std::string(operation) + ": " + vk::to_string(result));
     }
+}
+
+bool CanRetrySwapchain(vk::Result result)
+{
+    return result == vk::Result::eNotReady || result == vk::Result::eErrorOutOfDateKHR;
 }
 }
 
@@ -1220,7 +1245,11 @@ std::uint64_t FApplication::ExecuteMainRender(std::uint64_t maxFrames, bool smok
 void FApplication::MeasureFrames(FFrameMeasurement& Measurement, const std::filesystem::path& Output)
 {
     ExecuteRender<true>(0, false, &Measurement);
-    Measurement.Write(Output, _VulkanContext->GetSwapchainCreateInfo().presentMode, _bEnableValidation);
+    // Sampling cannot span a swapchain rebuild: a rebuild during sampling
+    // interrupts the measurement, while rebuilds before sampling update the
+    // active swapchain configuration. Pass the configuration used to present
+    // the measured frames.
+    Measurement.Write(Output, _VulkanContext->GetSwapchainCreateInfo(), _bEnableValidation);
 }
 
 // Specialize the loop at compile time so interactive frames have no measurement
@@ -1230,26 +1259,46 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
 {
     // Explicit opt-in guard, before UI/font upload or heavy shader initialization.
     CheckFramebufferPixelLimit();
-    const vk::ColorSpaceKHR SceneColorSpace = _VulkanContext->GetSwapchainCreateInfo().imageColorSpace;
-    // Both cached dynamic-rendering pNext data and resize callbacks refer to
-    // this stable, function-lifetime array. Do not replace it with lambda locals.
-    const std::array<vk::Format, 1> SceneColorFormat{
-        SelectSceneColorFormat(_VulkanContext->GetSwapchainCreateInfo().imageFormat, SceneColorSpace)};
+    const auto SdrSurface = _VulkanContext->GetSdrSurfaceFormat();
+    const auto ScRgbSurface = _VulkanContext->GetHdrSurfaceFormat(vk::ColorSpaceKHR::eExtendedSrgbLinearEXT);
+    const auto Hdr10Surface = _VulkanContext->GetHdrSurfaceFormat(vk::ColorSpaceKHR::eHdr10St2084EXT);
+    const auto PreferredHdrSurface = ScRgbSurface ? ScRgbSurface : Hdr10Surface;
+    const bool hdrAvailable = PreferredHdrSurface.has_value();
+    // ImGui uses one format for both the SDR scene and the offscreen HDR UI layer.
+    const auto UiFormat = _CameraOptics.SdrAvailable ? SdrSurface.format : vk::Format::eR8G8B8A8Unorm;
+    auto OutputMode = DisplayOutput(_VulkanContext->GetSwapchainCreateInfo().imageColorSpace);
+    // The pipeline manager borrows this format array. Update it before its
+    // rebuild callbacks when switching between scRGB and packed HDR10.
+    std::array HdrPresentFormats{PreferredHdrSurface.value_or(vk::SurfaceFormatKHR{}).format};
+    const auto MakeBlendArgs = [&]()
+    {
+        return FBlendArgs{_CameraOptics.Exposure,
+                          Npgs::FCameraOpticsSettings::kDefaultBloomStrength * _CameraOptics.BloomMultiplier,
+                          OutputMode};
+    };
+    const auto MakeHdrArgs = [&]()
+    {
+        return FHdrShaderArgs{_CameraOptics.Exposure, OutputMode};
+    };
     const auto physicalDevice = _VulkanContext->GetPhysicalDevice();
-    RequireOptimalFormatFeatures(SceneColorFormat[0], physicalDevice.getFormatProperties(SceneColorFormat[0]),
-        kSceneColorFeatures, "Scene/swapchain");
     RequireOptimalFormatFeatures(vk::Format::eR8G8B8A8Unorm,
         physicalDevice.getFormatProperties(vk::Format::eR8G8B8A8Unorm), kUIBlurFeatures, "UI blur");
-    NpgsCoreInfo("Presentation color path: SceneColor/Blend/swapchain format {}, colorSpace {}; "
-        "shader sRGB encoding, UI blur format R8G8B8A8Unorm.",
-        vk::to_string(SceneColorFormat[0]), vk::to_string(SceneColorSpace));
+    const auto LogPresentation = [&]()
+    {
+        const auto& info = _VulkanContext->GetSwapchainCreateInfo();
+        NpgsCoreInfo("Presentation color path: swapchain format {}, color space {}.",
+                     vk::to_string(info.imageFormat), vk::to_string(info.imageColorSpace));
+    };
+    LogPresentation();
     // 初始化 UI 渲染器
     _uiRenderer = std::make_unique<Grt::FVulkanUIRenderer>();
     // =========================================================================
     // [修改] UI 初始化逻辑
     // =========================================================================
 
-    if (!_uiRenderer->Initialize(_Window))
+    // The ImGui pipeline and texture descriptors survive an SDR/HDR change.
+    // In HDR the same UI pipeline draws to a transparent UNORM layer.
+    if (!_uiRenderer->Initialize(_Window, UiFormat))
     {
         throw std::runtime_error("Failed to initialize UI renderer.");
     }
@@ -1268,6 +1317,7 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
     std::unique_ptr<Grt::FColorAttachment> GaussBlurAttachment;
     // [新增] 用于存储当前帧无UI的纯净画面 (Full Size)
     std::unique_ptr<Grt::FColorAttachment> SceneColorAttachment;
+    std::unique_ptr<Grt::FColorAttachment> HdrUiAttachment;
     // [修改] 我们需要两个大小相同的中间纹理来进行 Ping-Pong
 // 它们的大小应该是我们模糊链中最大的尺寸，即 1/2 分辨率
     std::unique_ptr<Grt::FColorAttachment> UIBlurPingAttachment;
@@ -1320,6 +1370,18 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
 
     bool bOffscreenImagesUsed = false;
     bool bHistoryInitialized = false;
+    // Every color attachment allocated by this renderer goes through this
+    // factory so a failed allocation is reported with its attachment name.
+    // FColorAttachment adds eColorAttachment to the requested extra usage.
+    auto CreateColorAttachment = [](const char* Name, vk::Format Format, vk::Extent2D Extent,
+                                    vk::ImageUsageFlags ExtraUsage) -> std::unique_ptr<Grt::FColorAttachment>
+    {
+        auto Attachment = std::make_unique<Grt::FColorAttachment>(
+            Format, Extent, 1, vk::SampleCountFlagBits::e1, ExtraUsage);
+        if (!Attachment->IsValid())
+            throw std::runtime_error(std::string("Failed to allocate color attachment \"") + Name + "\"");
+        return Attachment;
+    };
     auto CreateFramebuffers = [&]() -> void
     {
         CheckVulkanResult(_VulkanContext->WaitIdle(), "Waiting to replace offscreen images");
@@ -1331,43 +1393,43 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
         if (HalfWindowSize.height == 0) HalfWindowSize.height = 1;
 
         // 1. History (保持全分辨率)
-        HistoryAttachment = std::make_unique<Grt::FColorAttachment>(
-            vk::Format::eR16G16B16A16Sfloat, _WindowSize, 1, vk::SampleCountFlagBits::e1,
-            vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst);
+        HistoryAttachment = CreateColorAttachment("History", vk::Format::eR16G16B16A16Sfloat, _WindowSize,
+            vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst);
 
         // 2. Prepass Attachments (修改为 HalfWindowSize)
         // Distortion: 即使是半分辨率，RG32F 也能保证向量精度
-        DistortionAttachment = std::make_unique<Grt::FColorAttachment>(
-            vk::Format::eR32G32B32A32Sfloat, HalfWindowSize, 1, vk::SampleCountFlagBits::e1, // <--- 使用 HalfWindowSize
+        DistortionAttachment = CreateColorAttachment("Distortion", vk::Format::eR32G32B32A32Sfloat, HalfWindowSize,
             vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled);
 
         // Volumetric: 半分辨率
-        VolumetricAttachment = std::make_unique<Grt::FColorAttachment>(
-            vk::Format::eR16G16B16A16Sfloat, HalfWindowSize, 1, vk::SampleCountFlagBits::e1, // <--- 使用 HalfWindowSize
+        VolumetricAttachment = CreateColorAttachment("Volumetric", vk::Format::eR16G16B16A16Sfloat, HalfWindowSize,
             vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled);
 
         // 3. Composite Output (保持全分辨率)
-        BlackHoleAttachment = std::make_unique<Grt::FColorAttachment>(
-            vk::Format::eR16G16B16A16Sfloat, _WindowSize, 1, vk::SampleCountFlagBits::e1,
+        BlackHoleAttachment = CreateColorAttachment("BlackHole", vk::Format::eR16G16B16A16Sfloat, _WindowSize,
             vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage |
             vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eColorAttachment);
 
-        PreBloomAttachment = std::make_unique<Grt::FColorAttachment>(
-            vk::Format::eR16G16B16A16Sfloat, _WindowSize, 1, vk::SampleCountFlagBits::e1,
+        PreBloomAttachment = CreateColorAttachment("PreBloom", vk::Format::eR16G16B16A16Sfloat, _WindowSize,
             vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage |
             vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst);
 
-        GaussBlurAttachment = std::make_unique<Grt::FColorAttachment>(
-            vk::Format::eR16G16B16A16Sfloat, _WindowSize, 1, vk::SampleCountFlagBits::e1,
+        GaussBlurAttachment = CreateColorAttachment("GaussBlur", vk::Format::eR16G16B16A16Sfloat, _WindowSize,
             vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage |
             vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst);
 
 
-        SceneColorAttachment = std::make_unique<Grt::FColorAttachment>(
-            SceneColorFormat[0], _WindowSize, 1, vk::SampleCountFlagBits::e1,
-            vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled |
-            vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst
-        );
+        const bool hdr = OutputMode != EDisplayOutput::kSdr;
+        const auto sceneUsage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled;
+        SceneColorAttachment = CreateColorAttachment("SceneColor",
+            hdr ? kHdrSceneFormat : SdrSurface.format, _WindowSize,
+            hdr ? sceneUsage : (sceneUsage | vk::ImageUsageFlagBits::eTransferSrc));
+        HdrUiAttachment.reset();
+        if (hdr)
+        {
+            HdrUiAttachment = CreateColorAttachment("HdrUi", UiFormat, _WindowSize,
+                vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled);
+        }
 
         // [修改] 创建用于 Ping-Pong 的纹理 (Half Size)
         vk::Extent2D halfSize = { _WindowSize.width / 2, _WindowSize.height / 2 };
@@ -1378,15 +1440,9 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
             vk::ImageUsageFlagBits::eTransferSrc |
             vk::ImageUsageFlagBits::eTransferDst;
 
-        UIBlurPingAttachment = std::make_unique<Grt::FColorAttachment>(
-            vk::Format::eR8G8B8A8Unorm, halfSize, 1, vk::SampleCountFlagBits::e1, blurUsageFlags
-        );
-        UIBlurPongAttachment = std::make_unique<Grt::FColorAttachment>(
-            vk::Format::eR8G8B8A8Unorm, halfSize, 1, vk::SampleCountFlagBits::e1, blurUsageFlags
-        );
-        UIBlurAttachment = std::make_unique<Grt::FColorAttachment>(
-            vk::Format::eR8G8B8A8Unorm, halfSize, 1, vk::SampleCountFlagBits::e1, blurUsageFlags
-        );
+        UIBlurPingAttachment = CreateColorAttachment("UIBlurPing", vk::Format::eR8G8B8A8Unorm, halfSize, blurUsageFlags);
+        UIBlurPongAttachment = CreateColorAttachment("UIBlurPong", vk::Format::eR8G8B8A8Unorm, halfSize, blurUsageFlags);
+        UIBlurAttachment = CreateColorAttachment("UIBlur", vk::Format::eR8G8B8A8Unorm, halfSize, blurUsageFlags);
 
         HistoryAttachmentInfo.setImageView(*HistoryAttachment->GetImageView());
         DistortionAttachmentInfo.setImageView(*DistortionAttachment->GetImageView()); // New
@@ -1402,11 +1458,20 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
         CheckVulkanResult(_VulkanContext->WaitIdle(), "Waiting to retire offscreen images");
     };
 
+    // Create callbacks run in registration order: update mode and extent,
+    // rebuild attachments, then bind their views in CreatePostDescriptors.
+    // If initialization throws before the render guard is in place, Terminate
+    // removes these registrations before Vulkan teardown can invoke them.
     _VulkanContext->RegisterAutoRemovedCallbacks(Grt::FVulkanContext::ECallbackType::kCreateSwapchain,
-        "UpdateFramebufferExtent", [this, &SceneColorFormat, SceneColorSpace]()
+        "UpdateFramebufferExtent", [&]()
         {
             const auto& info = _VulkanContext->GetSwapchainCreateInfo();
-            ValidateUnchangedSceneFormat(SceneColorFormat[0], SceneColorSpace, info.imageFormat, info.imageColorSpace);
+            const auto newMode = DisplayOutput(info.imageColorSpace);
+            if (newMode != OutputMode)
+                LogPresentation();
+            if (newMode != EDisplayOutput::kSdr)
+                HdrPresentFormats[0] = info.imageFormat;
+            OutputMode = newMode;
             _WindowSize = info.imageExtent;
         });
     CreateFramebuffers();
@@ -1440,7 +1505,8 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
     {
         { { 0, sizeof(FQuadOnlyVertex), false } },
         { { 0, 0, offsetof(FQuadOnlyVertex, Position) } },
-        { { 0, 0, false } }
+        { { 0, 0, false } },
+        { { vk::ShaderStageFlagBits::eFragment, { "Exposure", "BloomStrength", "OutputMode" } } }
     };
     constexpr auto BlackbodyLuminanceFormat = vk::Format::eR32Sfloat;
     constexpr auto LutFeatures = vk::FormatFeatureFlagBits::eSampledImage |
@@ -1468,6 +1534,21 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
     AssetManager->AddAsset<Art::FShader>("PreBloom", PreBloomShaderFiles, ComputeResourceInfo);
     AssetManager->AddAsset<Art::FShader>("GaussBlur", GaussBlurShaderFiles, ComputeResourceInfo);
     AssetManager->AddAsset<Art::FShader>("Blend", BlendShaderFiles, BlendResourceInfo);
+    if (hdrAvailable)
+    {
+        Art::FShader::FResourceInfo HdrPreviewResourceInfo
+        {
+            { { 0, sizeof(FQuadOnlyVertex), false } },
+            { { 0, 0, offsetof(FQuadOnlyVertex, Position) } },
+            { { 0, 0, false } },
+            { { vk::ShaderStageFlagBits::eFragment, { "Exposure", "OutputMode" } } }
+        };
+        Art::FShader::FResourceInfo HdrPresentResourceInfo = HdrPreviewResourceInfo;
+        const std::vector<std::string> HdrPreviewShaderFiles{ "ScreenQuad.vert.spv", "HdrPreview.frag.spv" };
+        const std::vector<std::string> HdrPresentShaderFiles{ "ScreenQuad.vert.spv", "HdrPresent.frag.spv" };
+        AssetManager->AddAsset<Art::FShader>("HdrPreview", HdrPreviewShaderFiles, HdrPreviewResourceInfo);
+        AssetManager->AddAsset<Art::FShader>("HdrPresent", HdrPresentShaderFiles, HdrPresentResourceInfo);
+    }
     constexpr auto SkyboxFormat = vk::Format::eR8G8B8A8Srgb;
     constexpr auto SkyboxPng16Transfer = Art::FTextureCube::EPng16Transfer::kPq;
     constexpr auto ColorLutFormat = vk::Format::eR16G16B16A16Sfloat;
@@ -1549,9 +1630,15 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
 
     auto* PrepassShader = AssetManager->GetAsset<Art::FShader>("BlackHolePrepass");
     auto* CompositeShader = AssetManager->GetAsset<Art::FShader>("BlackHoleComposite");
+    // The first batch capture lazily creates the shader and asks
+    // FPipelineManager to cache the pipeline create info; PipelineManager
+    // recreates the capture pipeline automatically on swapchain rebuilds.
+    Art::FShader* CaptureCompositeShader = nullptr;
     auto* PreBloomShader = AssetManager->GetAsset<Art::FShader>("PreBloom");
     auto* GaussBlurShader = AssetManager->GetAsset<Art::FShader>("GaussBlur");
     auto* BlendShader = AssetManager->GetAsset<Art::FShader>("Blend");
+    auto* HdrPreviewShader = hdrAvailable ? AssetManager->GetAsset<Art::FShader>("HdrPreview") : nullptr;
+    auto* HdrPresentShader = hdrAvailable ? AssetManager->GetAsset<Art::FShader>("HdrPresent") : nullptr;
     auto* NPGSTexture = AssetManager->GetAsset<Art::FTexture2D>("NPGSTexture");
     auto* DiskTexture = NPGSTexture;
     if constexpr (Measure)
@@ -1674,6 +1761,80 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
     const auto& BlackbodyLuminanceSampler = BlackbodyLuminancePointSampler
         ? *BlackbodyLuminancePointSampler : SkyFrequencySampler;
 
+    auto WriteCompositeHistoryDescriptor = [&](Art::FShader& Shader, Grt::FColorAttachment& History) -> void
+    {
+        // Binding 0: History Texture
+        ImageInfos.clear();
+        ImageInfos.push_back(vk::DescriptorImageInfo(
+            nullptr, *History.GetImageView(), vk::ImageLayout::eShaderReadOnlyOptimal));
+        Shader.WriteSharedDescriptors(1, 0, vk::DescriptorType::eSampledImage, ImageInfos);
+    };
+
+    // Composite is the only stage that consumes these scene attachments.
+    auto WriteCompositeSceneDescriptors = [&](Grt::FColorAttachment& History,
+                                               Grt::FColorAttachment& Distortion,
+                                               Grt::FColorAttachment& Volumetric) -> void
+    {
+        WriteCompositeHistoryDescriptor(*CompositeShader, History);
+
+        ImageInfos.clear();
+        ImageInfos.push_back(vk::DescriptorImageInfo(
+            *PointSampler, *Distortion.GetImageView(), vk::ImageLayout::eShaderReadOnlyOptimal));
+        CompositeShader->WriteSharedDescriptors(1, 7, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
+
+        ImageInfos.clear();
+        ImageInfos.push_back(vk::DescriptorImageInfo(
+            *FramebufferSampler, *Volumetric.GetImageView(), vk::ImageLayout::eShaderReadOnlyOptimal));
+        CompositeShader->WriteSharedDescriptors(1, 8, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
+    };
+
+    auto WriteCompositeStaticDescriptors = [&](Art::FShader& Shader, Art::FTexture2D* ImageTexture) -> void
+    {
+        ImageInfos.clear();
+        ImageInfos.push_back(Background0->CreateDescriptorImageInfo(Sampler));
+        Shader.WriteSharedDescriptors(1, 1, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
+
+        ImageInfos.clear();
+        ImageInfos.push_back(Antiground0->CreateDescriptorImageInfo(Sampler));
+        Shader.WriteSharedDescriptors(1, 2, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
+
+        ImageInfos.clear();
+        ImageInfos.push_back(Background1->CreateDescriptorImageInfo(Sampler));
+        Shader.WriteSharedDescriptors(1, 3, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
+
+        ImageInfos.clear();
+        ImageInfos.push_back(Antiground1->CreateDescriptorImageInfo(Sampler));
+        Shader.WriteSharedDescriptors(1, 4, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
+
+        ImageInfos.clear();
+        ImageInfos.push_back(Background2->CreateDescriptorImageInfo(Sampler));
+        Shader.WriteSharedDescriptors(1, 5, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
+
+        ImageInfos.clear();
+        ImageInfos.push_back(Antiground2->CreateDescriptorImageInfo(Sampler));
+        Shader.WriteSharedDescriptors(1, 6, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
+
+        ImageInfos.clear();
+        ImageInfos.push_back(ImageTexture->CreateDescriptorImageInfo(Sampler));
+        Shader.WriteSharedDescriptors(1, 9, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
+
+        ImageInfos.clear();
+        ImageInfos.push_back(SkyFrequencyLut->CreateDescriptorImageInfo(SkyFrequencySampler));
+        Shader.WriteSharedDescriptors(1, 10, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
+
+        ImageInfos.clear();
+        ImageInfos.push_back(BlackbodyColor->CreateDescriptorImageInfo(SkyFrequencySampler));
+        Shader.WriteSharedDescriptors(1, 11, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
+
+        ImageInfos.clear();
+        ImageInfos.push_back(BlackbodyLuminance->CreateDescriptorImageInfo(BlackbodyLuminanceSampler));
+        Shader.WriteSharedDescriptors(1, 12, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
+
+        ImageInfos.clear();
+        ImageInfos.push_back(HAlphaLut->CreateDescriptorImageInfo(SkyFrequencySampler));
+        Shader.WriteSharedDescriptors(1, 13, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
+    };
+
     auto CreatePostDescriptors = [&]() -> void
     {
         // Prepass traces rays but does not sample the background.
@@ -1684,68 +1845,24 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
         ImageInfos.clear();
         ImageInfos.push_back(BlackbodyColor->CreateDescriptorImageInfo(SkyFrequencySampler));
         PrepassShader->WriteSharedDescriptors(1, 11, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
-        CompositeShader->WriteSharedDescriptors(1, 11, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
 
         ImageInfos.clear();
         ImageInfos.push_back(BlackbodyLuminance->CreateDescriptorImageInfo(BlackbodyLuminanceSampler));
         PrepassShader->WriteSharedDescriptors(1, 12, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
-        CompositeShader->WriteSharedDescriptors(1, 12, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
         // 2. Composite Descriptors (Set 1)
         // ----------------------------------------------------
-        // Binding 0: History Texture
-        ImageInfos.clear();
-        vk::DescriptorImageInfo HistoryFrameImageInfo(nullptr, *HistoryAttachment->GetImageView(), vk::ImageLayout::eShaderReadOnlyOptimal);
-        ImageInfos.push_back(HistoryFrameImageInfo);
-        CompositeShader->WriteSharedDescriptors(1, 0, vk::DescriptorType::eSampledImage, ImageInfos);
-
-        ImageInfos.clear();
-        ImageInfos.push_back(Background0->CreateDescriptorImageInfo(Sampler));
-        CompositeShader->WriteSharedDescriptors(1, 1, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
-
-        ImageInfos.clear();
-        ImageInfos.push_back(Antiground0->CreateDescriptorImageInfo(Sampler));
-        CompositeShader->WriteSharedDescriptors(1, 2, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
-
-
-        ImageInfos.clear();
-        ImageInfos.push_back(Background1->CreateDescriptorImageInfo(Sampler));
-        CompositeShader->WriteSharedDescriptors(1, 3, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
-
-        ImageInfos.clear();
-        ImageInfos.push_back(Antiground1->CreateDescriptorImageInfo(Sampler));
-        CompositeShader->WriteSharedDescriptors(1, 4, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
-
-
-        ImageInfos.clear();
-        ImageInfos.push_back(Background2->CreateDescriptorImageInfo(Sampler));
-        CompositeShader->WriteSharedDescriptors(1, 5, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
-
-        ImageInfos.clear();
-        ImageInfos.push_back(Antiground2->CreateDescriptorImageInfo(Sampler));
-        CompositeShader->WriteSharedDescriptors(1, 6, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
-
-        ImageInfos.clear();
-        ImageInfos.push_back(DiskTexture->CreateDescriptorImageInfo(Sampler));
-        CompositeShader->WriteSharedDescriptors(1, 9, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
-
-        ImageInfos.clear();
-        ImageInfos.push_back(SkyFrequencyLut->CreateDescriptorImageInfo(SkyFrequencySampler));
-        CompositeShader->WriteSharedDescriptors(1, 10, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
-
-        ImageInfos.clear();
-        ImageInfos.push_back(HAlphaLut->CreateDescriptorImageInfo(SkyFrequencySampler));
-        CompositeShader->WriteSharedDescriptors(1, 13, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
-
-        ImageInfos.clear();
-        vk::DescriptorImageInfo DistortionImageInfo(*PointSampler, *DistortionAttachment->GetImageView(), vk::ImageLayout::eShaderReadOnlyOptimal);
-        ImageInfos.push_back(DistortionImageInfo);
-        CompositeShader->WriteSharedDescriptors(1, 7, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
-
-        ImageInfos.clear();
-        vk::DescriptorImageInfo VolumetricImageInfo(*FramebufferSampler, *VolumetricAttachment->GetImageView(), vk::ImageLayout::eShaderReadOnlyOptimal);
-        ImageInfos.push_back(VolumetricImageInfo);
-        CompositeShader->WriteSharedDescriptors(1, 8, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
-
+        WriteCompositeSceneDescriptors(*HistoryAttachment, *DistortionAttachment, *VolumetricAttachment);
+        WriteCompositeStaticDescriptors(*CompositeShader, DiskTexture);
+        if (CaptureCompositeShader)
+        {
+            // Capture-only static bindings reference swapchain-independent
+            // assets and are written once at lazy creation (binding 9 follows
+            // disk changes separately). Between captures binding 0 points at
+            // the window History, so only that view must follow a swapchain
+            // rebuild; the next capture independently binds its own
+            // CaptureHistory.
+            WriteCompositeHistoryDescriptor(*CaptureCompositeShader, *HistoryAttachment);
+        }
 
         vk::DescriptorImageInfo BlackHoleImageInfo(
             *FramebufferSampler, *BlackHoleAttachment->GetImageView(), vk::ImageLayout::eShaderReadOnlyOptimal);
@@ -1777,6 +1894,16 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
         ImageInfos.push_back(GaussBlurImageInfoForSample);
         BlendShader->WriteSharedDescriptors(1, 0, vk::DescriptorType::eCombinedImageSampler, ImageInfos);
 
+        if (HdrUiAttachment)
+        {
+            const std::vector SceneInfo{vk::DescriptorImageInfo(
+                *FramebufferSampler, *SceneColorAttachment->GetImageView(), vk::ImageLayout::eShaderReadOnlyOptimal)};
+            const std::vector UiInfo{vk::DescriptorImageInfo(
+                *PointSampler, *HdrUiAttachment->GetImageView(), vk::ImageLayout::eShaderReadOnlyOptimal)};
+            HdrPreviewShader->WriteSharedDescriptors(0, 0, vk::DescriptorType::eCombinedImageSampler, SceneInfo);
+            HdrPresentShader->WriteSharedDescriptors(0, 0, vk::DescriptorType::eCombinedImageSampler, SceneInfo);
+            HdrPresentShader->WriteSharedDescriptors(0, 1, vk::DescriptorType::eCombinedImageSampler, UiInfo);
+        }
 
 
         // [新增] 将 UI 模糊纹理注册给 ImGui
@@ -1892,7 +2019,18 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
     PipelineManager->CreateGraphicsPipeline("BlackHoleCompositePipeline", "BlackHoleComposite", CompositeCreateInfoPack);
 
     // 3. Other Pipelines
-    vk::PipelineRenderingCreateInfo BlendRenderingCreateInfo = vk::PipelineRenderingCreateInfo().setColorAttachmentCount(1).setColorAttachmentFormats(SceneColorFormat);
+    // PipelineManager caches the pNext and format pointers for later recreations.
+    const std::array SdrSceneFormats{UiFormat};
+    const std::array HdrSceneFormats{kHdrSceneFormat};
+    const std::array HdrPreviewFormats{vk::Format::eR8G8B8A8Unorm};
+    vk::PipelineRenderingCreateInfo BlendRenderingCreateInfo =
+        vk::PipelineRenderingCreateInfo().setColorAttachmentFormats(SdrSceneFormats);
+    vk::PipelineRenderingCreateInfo HdrBlendRenderingCreateInfo =
+        vk::PipelineRenderingCreateInfo().setColorAttachmentFormats(HdrSceneFormats);
+    vk::PipelineRenderingCreateInfo HdrPreviewRenderingCreateInfo =
+        vk::PipelineRenderingCreateInfo().setColorAttachmentFormats(HdrPreviewFormats);
+    vk::PipelineRenderingCreateInfo HdrPresentRenderingCreateInfo =
+        vk::PipelineRenderingCreateInfo().setColorAttachmentFormats(HdrPresentFormats);
     Grt::FGraphicsPipelineCreateInfoPack BlendCreateInfoPack = CompositeCreateInfoPack; // 复用配置
     // 3. 修改 BlendPipeline 配置
     BlendCreateInfoPack.DynamicStates = dynamicStates;
@@ -1901,6 +2039,15 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
     BlendCreateInfoPack.GraphicsPipelineCreateInfo.setPNext(&BlendRenderingCreateInfo);
 
     PipelineManager->CreateGraphicsPipeline("BlendPipeline", "Blend", BlendCreateInfoPack);
+    if (hdrAvailable)
+    {
+        BlendCreateInfoPack.GraphicsPipelineCreateInfo.setPNext(&HdrBlendRenderingCreateInfo);
+        PipelineManager->CreateGraphicsPipeline("HdrBlendPipeline", "Blend", BlendCreateInfoPack);
+        BlendCreateInfoPack.GraphicsPipelineCreateInfo.setPNext(&HdrPreviewRenderingCreateInfo);
+        PipelineManager->CreateGraphicsPipeline("HdrPreviewPipeline", "HdrPreview", BlendCreateInfoPack);
+        BlendCreateInfoPack.GraphicsPipelineCreateInfo.setPNext(&HdrPresentRenderingCreateInfo);
+        PipelineManager->CreateGraphicsPipeline("HdrPresentPipeline", "HdrPresent", BlendCreateInfoPack);
+    }
     PipelineManager->CreateComputePipeline("PreBloomPipeline", "PreBloom");
     PipelineManager->CreateComputePipeline("GaussBlurPipeline", "GaussBlur");
 
@@ -1909,6 +2056,9 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
     vk::Pipeline PreBloomPipeline;
     vk::Pipeline GaussBlurPipeline;
     vk::Pipeline BlendPipeline;
+    vk::Pipeline HdrBlendPipeline;
+    vk::Pipeline HdrPreviewPipeline;
+    vk::Pipeline HdrPresentPipeline;
 
     auto GetPipelines = [&]() -> void
     {
@@ -1917,6 +2067,12 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
         PreBloomPipeline = PipelineManager->GetPipeline("PreBloomPipeline");
         GaussBlurPipeline = PipelineManager->GetPipeline("GaussBlurPipeline");
         BlendPipeline = PipelineManager->GetPipeline("BlendPipeline");
+        if (hdrAvailable)
+        {
+            HdrBlendPipeline = PipelineManager->GetPipeline("HdrBlendPipeline");
+            HdrPreviewPipeline = PipelineManager->GetPipeline("HdrPreviewPipeline");
+            HdrPresentPipeline = PipelineManager->GetPipeline("HdrPresentPipeline");
+        }
     };
 
     GetPipelines();
@@ -1927,6 +2083,9 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
     auto PreBloomPipelineLayout = PipelineManager->GetPipelineLayout("PreBloomPipeline");
     auto GaussBlurPipelineLayout = PipelineManager->GetPipelineLayout("GaussBlurPipeline");
     auto BlendPipelineLayout = PipelineManager->GetPipelineLayout("BlendPipeline");
+    const auto HdrBlendPipelineLayout = hdrAvailable ? PipelineManager->GetPipelineLayout("HdrBlendPipeline") : vk::PipelineLayout{};
+    const auto HdrPreviewPipelineLayout = hdrAvailable ? PipelineManager->GetPipelineLayout("HdrPreviewPipeline") : vk::PipelineLayout{};
+    const auto HdrPresentPipelineLayout = hdrAvailable ? PipelineManager->GetPipelineLayout("HdrPresentPipeline") : vk::PipelineLayout{};
 
     // Fences & Command Buffers
     std::vector<Grt::FVulkanFence> InFlightFences;
@@ -1934,17 +2093,23 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
     std::vector<Grt::FVulkanSemaphore> Semaphores_RenderFinished;
     for (std::size_t i = 0; i != Config::Graphics::kMaxFrameInFlight; ++i)
     {
-        InFlightFences.emplace_back(vk::FenceCreateFlagBits::eSignaled);
-        Semaphores_ImageAvailable.emplace_back(vk::SemaphoreCreateFlags());
+        const auto& Fence = InFlightFences.emplace_back(vk::FenceCreateFlagBits::eSignaled);
+        // The base reports creation status; FVulkanFence::GetStatus polls a live fence.
+        CheckVulkanResult(static_cast<const Grt::FVulkanFence::Base&>(Fence).GetStatus(), "Creating frame fence");
+        CheckVulkanResult(Semaphores_ImageAvailable.emplace_back(vk::SemaphoreCreateFlags()).GetStatus(),
+                          "Creating swapchain image-available semaphore");
     }
     // Presentation may still be waiting after a frame fence signals. Reuse its
     // semaphore only when the corresponding swapchain image is acquired again.
     auto CreatePresentSemaphores = [&]()
     {
         Semaphores_RenderFinished.clear();
-        for (std::uint32_t i = 0; i < _VulkanContext->GetSwapchainImageCount(); ++i)
+        const auto imageCount = _VulkanContext->GetSwapchainImageCount();
+        Semaphores_RenderFinished.reserve(imageCount);
+        for (std::uint32_t i = 0; i < imageCount; ++i)
         {
-            Semaphores_RenderFinished.emplace_back(vk::SemaphoreCreateFlags());
+            CheckVulkanResult(Semaphores_RenderFinished.emplace_back(vk::SemaphoreCreateFlags()).GetStatus(),
+                              "Creating swapchain render-finished semaphore");
         }
     };
     CreatePresentSemaphores();
@@ -1959,31 +2124,55 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
     std::uint32_t  CurrentFrame = 0;
     Grt::FVulkanFence* PreviousFrameFence = nullptr;
     vk::ImageSubresourceRange SubresourceRange(vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1);
+    const auto DrawHdrFullscreen = [&](vk::CommandBuffer command, vk::Extent2D extent, vk::ImageView view,
+                                       vk::Pipeline pipeline, vk::PipelineLayout layout, Art::FShader& shader)
+    {
+        const vk::Rect2D area({0, 0}, extent);
+        const vk::Viewport viewport(0.0f, float(extent.height), float(extent.width),
+                                    -float(extent.height), 0.0f, 1.0f);
+        const auto attachment = vk::RenderingAttachmentInfo()
+            .setImageView(view)
+            .setImageLayout(vk::ImageLayout::eColorAttachmentOptimal)
+            .setLoadOp(vk::AttachmentLoadOp::eDontCare)
+            .setStoreOp(vk::AttachmentStoreOp::eStore);
+        command.beginRendering(vk::RenderingInfo().setRenderArea(area).setLayerCount(1).setColorAttachments(attachment));
+        command.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
+        command.bindVertexBuffers(0, *QuadOnlyVertexBuffer.GetBuffer(), Offset);
+        command.setViewport(0, viewport);
+        command.setScissor(0, area);
+        command.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout, 0, shader.GetDescriptorSets(CurrentFrame), {});
+        command.draw(6, 1, 0, 0);
+        command.endRendering();
+    };
 
     // A layout transition alone leaves history texels undefined.
-    auto InitHistoryFrame = [&]() -> void
+    auto InitHistoryImage = [&](Grt::FColorAttachment& History, bool& Initialized) -> void
     {
         vk::ImageMemoryBarrier2 InitHistoryBarrier(
-            bHistoryInitialized ? vk::PipelineStageFlagBits2::eFragmentShader : vk::PipelineStageFlagBits2::eNone,
-            bHistoryInitialized ? vk::AccessFlagBits2::eShaderRead : vk::AccessFlagBits2::eNone,
+            Initialized ? vk::PipelineStageFlagBits2::eFragmentShader : vk::PipelineStageFlagBits2::eNone,
+            Initialized ? vk::AccessFlagBits2::eShaderRead : vk::AccessFlagBits2::eNone,
             vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
-            bHistoryInitialized ? vk::ImageLayout::eShaderReadOnlyOptimal : vk::ImageLayout::eUndefined,
+            Initialized ? vk::ImageLayout::eShaderReadOnlyOptimal : vk::ImageLayout::eUndefined,
             vk::ImageLayout::eTransferDstOptimal, vk::QueueFamilyIgnored, vk::QueueFamilyIgnored,
-            *HistoryAttachment->GetImage(), SubresourceRange);
+            *History.GetImage(), SubresourceRange);
         vk::ImageMemoryBarrier2 HistoryReadyBarrier(
             vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
             vk::PipelineStageFlagBits2::eFragmentShader, vk::AccessFlagBits2::eShaderRead,
             vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eShaderReadOnlyOptimal,
-            vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, *HistoryAttachment->GetImage(), SubresourceRange);
+            vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, *History.GetImage(), SubresourceRange);
         auto& CommandBuffer = _VulkanContext->GetTransferCommandBuffer();
         CheckVulkanResult(CommandBuffer.Begin(), "Beginning history initialization");
         CommandBuffer->pipelineBarrier2(vk::DependencyInfo().setImageMemoryBarriers(InitHistoryBarrier));
-        CommandBuffer->clearColorImage(*HistoryAttachment->GetImage(), vk::ImageLayout::eTransferDstOptimal,
+        CommandBuffer->clearColorImage(*History.GetImage(), vk::ImageLayout::eTransferDstOptimal,
             vk::ClearColorValue(std::array<float, 4>{0.0f, 0.0f, 0.0f, 0.0f}), SubresourceRange);
         CommandBuffer->pipelineBarrier2(vk::DependencyInfo().setImageMemoryBarriers(HistoryReadyBarrier));
         CheckVulkanResult(CommandBuffer.End(), "Ending history initialization");
         CheckVulkanResult(_VulkanContext->ExecuteGraphicsCommands(CommandBuffer), "Initializing history image");
-        bHistoryInitialized = true;
+        Initialized = true;
+    };
+    auto InitHistoryFrame = [&]() -> void
+    {
+        InitHistoryImage(*HistoryAttachment, bHistoryInitialized);
     };
     InitHistoryFrame();
     _VulkanContext->RegisterAutoRemovedCallbacks(Grt::FVulkanContext::ECallbackType::kCreateSwapchain, "InitHistoryFrame", InitHistoryFrame);
@@ -2005,6 +2194,8 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
         Grt::FVulkanContext* Context;
         ~FRenderScope()
         {
+            // Also runs on exceptions, before the frame resources above
+            // (including semaphores still in use by presentation) are destroyed.
             Context->WaitIdle();
             Context->RemoveRegisteredCallbacks();
             g_GlobalSampler = nullptr;
@@ -2032,7 +2223,7 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
                 break;
             Measurement->Interrupt();
             Measurement->CheckSizeTimeout();
-            glfwWaitEventsTimeout(0.1);
+            glfwWaitEventsTimeout(kWsiRetryWaitSeconds);
             continue;
         }
         CheckFramebufferPixelLimit();
@@ -2040,6 +2231,24 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
         // use until they are made per-frame; image barriers below remain required.
         if (PreviousFrameFence)
             CheckVulkanResult(PreviousFrameFence->Wait(), "Waiting for shared offscreen images");
+        if constexpr (!Measure)
+        {
+            if (_CameraOptics.RequestedOutput != OutputMode)
+            {
+                // UI-driven switch before starting an ImGui frame or acquiring an image.
+                _VulkanContext->SetFramebufferSize(_FramebufferSize);
+                const auto result = _VulkanContext->SetSurfaceFormat(
+                    {vk::Format::eUndefined, PresentationColorSpace(_CameraOptics.RequestedOutput)});
+                if (CanRetrySwapchain(result))
+                {
+                    glfwWaitEventsTimeout(kWsiRetryWaitSeconds);
+                    continue;
+                }
+                CheckVulkanResult(result, "Switching SDR/HDR output");
+                _bFramebufferResized = false;
+                LastFrameTime = glfwGetTime();
+            }
+        }
         if (_bFramebufferResized)
         {
             if constexpr (Measure)
@@ -2047,7 +2256,11 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
                 Measurement->Interrupt();
                 Measurement->CheckSizeTimeout();
             }
-            RebuildSwapchain();
+            if (!RebuildSwapchain())
+            {
+                glfwWaitEventsTimeout(kWsiRetryWaitSeconds);
+                continue;
+            }
             if (smokeResizeRequested && _FramebufferSize != smokeOriginalFramebuffer &&
                 _WindowSize != smokeOriginalExtent)
             {
@@ -2055,6 +2268,9 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
                 smokeRebuiltExtent = _WindowSize;
             }
         }
+        const bool hdrActive = OutputMode != EDisplayOutput::kSdr;
+        const auto ActiveBlendPipeline = hdrActive ? HdrBlendPipeline : BlendPipeline;
+        const auto ActiveBlendLayout = hdrActive ? HdrBlendPipelineLayout : BlendPipelineLayout;
 
         if constexpr (Measure)
             Measurement->BeforeFrame(_WindowSize);
@@ -2062,52 +2278,91 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
         // 开始 UI 帧
 
 
-// ==== 将这段代码直接放在 glfwPollEvents(); 的下一行 ====
         if (!Measure && g_bRequestScreenshot)
         {
             g_bRequestScreenshot = false;
             std::cout << "[Screenshot] Starting Automated 4K High-Quality Batch Capture..." << std::endl;
 
-            _VulkanContext->WaitIdle();
+            CheckVulkanResult(_VulkanContext->WaitIdle(), "Waiting before batch capture");
 
-            // 1. 备份当前帧状态
-            vk::Extent2D OldWindowSize = _WindowSize;
+            const vk::Extent2D CaptureExtent{ 3840, 2160 };
+            // Readback is tightly packed RGBA16F; the file uses only RGB.
+            constexpr auto CaptureFormat = vk::Format::eR16G16B16A16Sfloat;
+            constexpr std::size_t CaptureChannelCount = 4;
+            constexpr std::size_t CapturePixelBytes = CaptureChannelCount * sizeof(std::uint16_t);
+            constexpr int OutputChannelCount = 3;
+            if (!CaptureCompositeShader)
+            {
+                // Lazy creation keeps normal startup free of the capture-only
+                // shader module, descriptor sets, and graphics pipeline.
+                // PipelineManager caches a copy of CaptureCreateInfoPack (whose
+                // pNext borrows CompositeRenderingCreateInfo) and recreates
+                // this pipeline automatically on later swapchain rebuilds, so
+                // the capture path never recreates it itself. Its static
+                // bindings are written once here; binding 9 is refreshed when
+                // the selected disk changes.
+                const std::vector<std::string> CaptureCompositeShaderFiles{ "ScreenQuad.vert.spv", bLinearLuminance
+                    ? "BlackHole_composite_capture.frag.spv" : "BlackHole_composite_capture_manual_luminance.frag.spv" };
+                AssetManager->AddAsset<Art::FShader>("BlackHoleCaptureComposite", CaptureCompositeShaderFiles, QuadResourceInfo);
+                CaptureCompositeShader = AssetManager->GetAsset<Art::FShader>("BlackHoleCaptureComposite");
+                ShaderResourceManager->BindShaderToBuffers("GameArgs", "BlackHoleCaptureComposite");
+                ShaderResourceManager->BindShaderToBuffers("BlackHoleArgs", "BlackHoleCaptureComposite");
+                Grt::FGraphicsPipelineCreateInfoPack CaptureCreateInfoPack = CompositeCreateInfoPack;
+                PipelineManager->CreateGraphicsPipeline("BlackHoleCaptureCompositePipeline", "BlackHoleCaptureComposite", CaptureCreateInfoPack);
+                WriteCompositeStaticDescriptors(*CaptureCompositeShader, DiskTexture);
+                // Start bound to window History; each batch binds its own
+                // CaptureHistory below and restores this binding on cleanup.
+                WriteCompositeHistoryDescriptor(*CaptureCompositeShader, *HistoryAttachment);
+            }
+            const auto CaptureCompositePipeline = PipelineManager->GetPipeline("BlackHoleCaptureCompositePipeline");
+            const auto CaptureCompositePipelineLayout = PipelineManager->GetPipelineLayout("BlackHoleCaptureCompositePipeline");
+
+            // Capture consumes only the composite output and History
+            // attachments; window-size Bloom, display, HDR UI, UI blur, and
+            // ImGui texture resources stay allocated and bound unchanged.
+            auto CaptureHistory = CreateColorAttachment("ScreenshotHistory", CaptureFormat, CaptureExtent,
+                vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst);
+            auto CaptureBlackHole = CreateColorAttachment("ScreenshotBlackHole", CaptureFormat, CaptureExtent,
+                vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eTransferSrc);
+            vk::RenderingAttachmentInfo CaptureBlackHoleInfo = BlackHoleAttachmentInfo;
+            CaptureBlackHoleInfo.setImageView(*CaptureBlackHole->GetImageView());
+            bool bCaptureHistoryInitialized = false;
+            WriteCompositeHistoryDescriptor(*CaptureCompositeShader, *CaptureHistory);
+
+            // Save the interactive uniforms and camera FOV for restoration.
             FGameArgs OldGameArgs = GameArgs;
             FBlackHoleArgs OldBlackHoleArgs = BlackHoleArgs;
             float Old_cfov = cfov; // 备份相机FOV
 
-            // 2. 覆盖全局渲染设定为 4K (3840x2160) 和高精度
-            _WindowSize = vk::Extent2D{ 3840, 2160 };
-            GameArgs.Resolution = glm::vec2(3840.0f, 2160.0f);
-            BlackHoleArgs.Prepass = 0;       // 强制禁用 Prepass，全分辨率采样
+            GameArgs.Resolution = glm::vec2(CaptureExtent.width, CaptureExtent.height);
             BlackHoleArgs.Quality = 10.0f;   // 高精度步长
-
-            // 重新创建 4K 的 Framebuffers 和 Descriptors
-            CreateFramebuffers();
-            CreatePostDescriptors();
 
             // 提前为主机拷贝准备 Staging Buffer (只需分配一次)
             vk::Device device = _VulkanContext->GetDevice();
-            vk::DeviceSize bufferSize = 3840 * 2160 * 8; // R16G16B16A16
+            vk::DeviceSize bufferSize = vk::DeviceSize(CaptureExtent.width) * CaptureExtent.height * CapturePixelBytes;
             vk::BufferCreateInfo bufInfo({}, bufferSize, vk::BufferUsageFlagBits::eTransferDst);
-            vk::Buffer stagingBuffer = device.createBuffer(bufInfo);
+            // Destroy the buffer before the memory it is bound to.
+            vk::UniqueDeviceMemory stagingMemory;
+            auto stagingBuffer = device.createBufferUnique(bufInfo);
 
-            vk::MemoryRequirements memReqs = device.getBufferMemoryRequirements(stagingBuffer);
+            vk::MemoryRequirements memReqs = device.getBufferMemoryRequirements(*stagingBuffer);
             vk::PhysicalDeviceMemoryProperties memProperties = _VulkanContext->GetPhysicalDevice().getMemoryProperties();
-            uint32_t memTypeIndex = 0;
-            for (uint32_t i = 0; i < memProperties.memoryTypeCount; i++)
+            std::uint32_t memTypeIndex = 0;
+            for (; memTypeIndex < memProperties.memoryTypeCount; ++memTypeIndex)
             {
-                if ((memReqs.memoryTypeBits & (1 << i)) &&
-                    (memProperties.memoryTypes[i].propertyFlags & (vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent)) ==
+                if ((memReqs.memoryTypeBits & (1u << memTypeIndex)) &&
+                    (memProperties.memoryTypes[memTypeIndex].propertyFlags & (vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent)) ==
                     (vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent))
                 {
-                    memTypeIndex = i;
                     break;
                 }
             }
+            if (memTypeIndex == memProperties.memoryTypeCount)
+                throw std::runtime_error("No host-visible coherent memory type for screenshot readback.");
+
             vk::MemoryAllocateInfo allocInfo(memReqs.size, memTypeIndex);
-            vk::DeviceMemory stagingMemory = device.allocateMemory(allocInfo);
-            device.bindBufferMemory(stagingBuffer, stagingMemory, 0);
+            stagingMemory = device.allocateMemoryUnique(allocInfo);
+            device.bindBufferMemory(*stagingBuffer, *stagingMemory, 0);
 
             // ================= 批量截图参数与任务列表 =================
             struct ScreenshotTask
@@ -2208,7 +2463,7 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
                 BlackHoleArgs.BlackHoleRelativeDiskNormal = (glm::mat4_cast(_FreeCamera->GetOrientation()) * glm::vec4(0.0f, 1.0f, 0.0f, 0.0f));
                 BlackHoleArgs.BlackHoleRelativeDiskTangen = (glm::mat4_cast(_FreeCamera->GetOrientation()) * glm::vec4(1.0f, 0.0f, 0.0f, 0.0f));
                 // ★★★ 必须清空历史帧缓冲！否则切换视角后前几帧会有严重残影 ★★★
-                InitHistoryFrame();
+                InitHistoryImage(*CaptureHistory, bCaptureHistoryInitialized);
 
                 // 4. 多帧累积循环
                 for (int i = 1; i <= AccumulationFrames; i++)
@@ -2218,207 +2473,104 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
 
                     // 更新 GPU UBO
                     ShaderResourceManager->UpdateEntrieBuffer(CurrentFrame, "GameArgs", GameArgs);
-                    FGameArgs PrepassArgs = GameArgs;
-                    PrepassArgs.Resolution = GameArgs.Resolution * 0.5f;
-                    ShaderResourceManager->UpdateEntrieBuffer(CurrentFrame, "GameArgsPrepass", PrepassArgs);
                     UploadBlackHoleArgs(CurrentFrame, BlackHoleArgs);
 
                     // 录制独立的截图 CommandBuffer
                     auto& Cmd = _VulkanContext->GetTransferCommandBuffer();
-                    Cmd.Begin();
+                    CheckVulkanResult(Cmd.Begin(), "Beginning screenshot command buffer");
 
-                    vk::Extent2D Half4K = { 1920, 1080 };
+                    // === 全分辨率 Composite ===
+                    vk::ImageMemoryBarrier2 cb3(vk::PipelineStageFlagBits2::eTopOfPipe, vk::AccessFlagBits2::eNone, vk::PipelineStageFlagBits2::eColorAttachmentOutput, vk::AccessFlagBits2::eColorAttachmentWrite, vk::ImageLayout::eUndefined, vk::ImageLayout::eColorAttachmentOptimal, vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, *CaptureBlackHole->GetImage(), SubresourceRange);
+                    Cmd->pipelineBarrier2(vk::DependencyInfo().setDependencyFlags(vk::DependencyFlagBits::eByRegion).setImageMemoryBarriers(cb3));
 
-                    // === 阶段 A: Prepass ===
-                    vk::ImageMemoryBarrier2 b1(vk::PipelineStageFlagBits2::eTopOfPipe, vk::AccessFlagBits2::eNone, vk::PipelineStageFlagBits2::eColorAttachmentOutput, vk::AccessFlagBits2::eColorAttachmentWrite, vk::ImageLayout::eUndefined, vk::ImageLayout::eColorAttachmentOptimal, vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, *DistortionAttachment->GetImage(), SubresourceRange);
-                    vk::ImageMemoryBarrier2 b2(vk::PipelineStageFlagBits2::eTopOfPipe, vk::AccessFlagBits2::eNone, vk::PipelineStageFlagBits2::eColorAttachmentOutput, vk::AccessFlagBits2::eColorAttachmentWrite, vk::ImageLayout::eUndefined, vk::ImageLayout::eColorAttachmentOptimal, vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, *VolumetricAttachment->GetImage(), SubresourceRange);
-                    std::array preBarriers = { b1, b2 };
-                    Cmd->pipelineBarrier2(vk::DependencyInfo().setDependencyFlags(vk::DependencyFlagBits::eByRegion).setImageMemoryBarriers(preBarriers));
-
-                    std::array<vk::RenderingAttachmentInfo, 2> PrepassAttachments = { DistortionAttachmentInfo, VolumetricAttachmentInfo };
-                    vk::RenderingInfo PrepassRenderingInfo = vk::RenderingInfo().setRenderArea(vk::Rect2D({ 0, 0 }, Half4K)).setLayerCount(1).setColorAttachments(PrepassAttachments);
-
-                    Cmd->beginRendering(PrepassRenderingInfo);
-                    Cmd->bindVertexBuffers(0, *QuadOnlyVertexBuffer.GetBuffer(), Offset);
-                    Cmd->bindPipeline(vk::PipelineBindPoint::eGraphics, PrepassPipeline);
-                    Cmd->bindDescriptorSets(vk::PipelineBindPoint::eGraphics, PrepassPipelineLayout, 0, PrepassShader->GetDescriptorSets(CurrentFrame), {});
-
-                    vk::Viewport vpHalf(0.0f, 1080.0f, 1920.0f, -1080.0f, 0.0f, 1.0f);
-                    vk::Rect2D scHalf({ 0, 0 }, { 1920, 1080 });
-                    Cmd->setViewport(0, 1, &vpHalf);
-                    Cmd->setScissor(0, 1, &scHalf);
-                    Cmd->draw(6, 1, 0, 0);
-                    Cmd->endRendering();
-
-                    // === 阶段 B: Composite ===
-                    vk::ImageMemoryBarrier2 cb1(vk::PipelineStageFlagBits2::eColorAttachmentOutput, vk::AccessFlagBits2::eColorAttachmentWrite, vk::PipelineStageFlagBits2::eFragmentShader, vk::AccessFlagBits2::eShaderRead, vk::ImageLayout::eColorAttachmentOptimal, vk::ImageLayout::eShaderReadOnlyOptimal, vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, *DistortionAttachment->GetImage(), SubresourceRange);
-                    vk::ImageMemoryBarrier2 cb2(vk::PipelineStageFlagBits2::eColorAttachmentOutput, vk::AccessFlagBits2::eColorAttachmentWrite, vk::PipelineStageFlagBits2::eFragmentShader, vk::AccessFlagBits2::eShaderRead, vk::ImageLayout::eColorAttachmentOptimal, vk::ImageLayout::eShaderReadOnlyOptimal, vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, *VolumetricAttachment->GetImage(), SubresourceRange);
-                    vk::ImageMemoryBarrier2 cb3(vk::PipelineStageFlagBits2::eTopOfPipe, vk::AccessFlagBits2::eNone, vk::PipelineStageFlagBits2::eColorAttachmentOutput, vk::AccessFlagBits2::eColorAttachmentWrite, vk::ImageLayout::eUndefined, vk::ImageLayout::eColorAttachmentOptimal, vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, *BlackHoleAttachment->GetImage(), SubresourceRange);
-                    std::array compBarriers = { cb1, cb2, cb3 };
-                    Cmd->pipelineBarrier2(vk::DependencyInfo().setDependencyFlags(vk::DependencyFlagBits::eByRegion).setImageMemoryBarriers(compBarriers));
-
-                    vk::RenderingInfo CompositeRenderingInfo = vk::RenderingInfo().setRenderArea(vk::Rect2D({ 0, 0 }, _WindowSize)).setLayerCount(1).setColorAttachments(BlackHoleAttachmentInfo);
+                    vk::RenderingInfo CompositeRenderingInfo = vk::RenderingInfo().setRenderArea(vk::Rect2D({ 0, 0 }, CaptureExtent)).setLayerCount(1).setColorAttachments(CaptureBlackHoleInfo);
 
                     Cmd->beginRendering(CompositeRenderingInfo);
                     Cmd->bindVertexBuffers(0, *QuadOnlyVertexBuffer.GetBuffer(), Offset);
-                    Cmd->bindPipeline(vk::PipelineBindPoint::eGraphics, CompositePipeline);
-                    Cmd->bindDescriptorSets(vk::PipelineBindPoint::eGraphics, CompositePipelineLayout, 0, CompositeShader->GetDescriptorSets(CurrentFrame), {});
+                    Cmd->bindPipeline(vk::PipelineBindPoint::eGraphics, CaptureCompositePipeline);
+                    Cmd->bindDescriptorSets(vk::PipelineBindPoint::eGraphics, CaptureCompositePipelineLayout, 0, CaptureCompositeShader->GetDescriptorSets(CurrentFrame), {});
 
-                    vk::Viewport vpFull(0.0f, 2160.0f, 3840.0f, -2160.0f, 0.0f, 1.0f);
-                    vk::Rect2D scFull({ 0, 0 }, { 3840, 2160 });
+                    vk::Viewport vpFull(0.0f, static_cast<float>(CaptureExtent.height), static_cast<float>(CaptureExtent.width), -static_cast<float>(CaptureExtent.height), 0.0f, 1.0f);
+                    vk::Rect2D scFull({ 0, 0 }, CaptureExtent);
                     Cmd->setViewport(0, 1, &vpFull);
                     Cmd->setScissor(0, 1, &scFull);
                     Cmd->draw(6, 1, 0, 0);
                     Cmd->endRendering();
 
-                    // === 更新历史帧缓冲 (时序累积) ===
-                    vk::ImageMemoryBarrier2 PreCopySrcBarrier(
-                        vk::PipelineStageFlagBits2::eColorAttachmentOutput, vk::AccessFlagBits2::eColorAttachmentWrite,
-                        vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead,
-                        vk::ImageLayout::eColorAttachmentOptimal, vk::ImageLayout::eTransferSrcOptimal,
-                        vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, *BlackHoleAttachment->GetImage(), SubresourceRange);
-                    vk::ImageMemoryBarrier2 PreCopyDstBarrier(
-                        vk::PipelineStageFlagBits2::eFragmentShader, vk::AccessFlagBits2::eShaderRead,
-                        vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
-                        vk::ImageLayout::eShaderReadOnlyOptimal, vk::ImageLayout::eTransferDstOptimal,
-                        vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, *HistoryAttachment->GetImage(), SubresourceRange);
-                    std::array preCopyBarriers{ PreCopySrcBarrier, PreCopyDstBarrier };
-                    Cmd->pipelineBarrier2(vk::DependencyInfo().setDependencyFlags(vk::DependencyFlagBits::eByRegion).setImageMemoryBarriers(preCopyBarriers));
-
-                    vk::ImageCopy HistoryCopyRegion = vk::ImageCopy()
-                        .setSrcSubresource(vk::ImageSubresourceLayers(vk::ImageAspectFlagBits::eColor, 0, 0, 1))
-                        .setDstSubresource(vk::ImageSubresourceLayers(vk::ImageAspectFlagBits::eColor, 0, 0, 1))
-                        .setExtent(vk::Extent3D(3840, 2160, 1));
-
-                    Cmd->copyImage(*BlackHoleAttachment->GetImage(), vk::ImageLayout::eTransferSrcOptimal,
-                        *HistoryAttachment->GetImage(), vk::ImageLayout::eTransferDstOptimal, HistoryCopyRegion);
-
-                    vk::ImageMemoryBarrier2 PostCopySrcBarrier(
-                        vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead,
-                        vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead,
-                        vk::ImageLayout::eTransferSrcOptimal, vk::ImageLayout::eShaderReadOnlyOptimal,
-                        vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, *BlackHoleAttachment->GetImage(), SubresourceRange);
-                    vk::ImageMemoryBarrier2 PostCopyDstBarrier(
-                        vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
-                        vk::PipelineStageFlagBits2::eFragmentShader, vk::AccessFlagBits2::eShaderRead,
-                        vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eShaderReadOnlyOptimal,
-                        vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, *HistoryAttachment->GetImage(), SubresourceRange);
-
-                    // === 阶段 C: PreBloom ===
-                    vk::ImageMemoryBarrier2 InitPreBloomBarrier(
-                        vk::PipelineStageFlagBits2::eTopOfPipe, vk::AccessFlagBits2::eNone,
-                        vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite,
-                        vk::ImageLayout::eUndefined, vk::ImageLayout::eGeneral,
-                        vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, *PreBloomAttachment->GetImage(), SubresourceRange);
-
-                    std::array bloomInitBarriers = { PostCopySrcBarrier, PostCopyDstBarrier, InitPreBloomBarrier };
-                    Cmd->pipelineBarrier2(vk::DependencyInfo().setDependencyFlags(vk::DependencyFlagBits::eByRegion).setImageMemoryBarriers(bloomInitBarriers));
-                    std::uint32_t ssWorkX = (3840 + 9) / 10;
-                    std::uint32_t ssWorkY = (2160 + 9) / 10;
-
-                    Cmd->bindPipeline(vk::PipelineBindPoint::eCompute, PreBloomPipeline);
-                    Cmd->bindDescriptorSets(vk::PipelineBindPoint::eCompute, PreBloomPipelineLayout, 0, PreBloomShader->GetDescriptorSets(CurrentFrame), {});
-                    Cmd->dispatch(ssWorkX, ssWorkY, 1);
-
-                    // === 阶段 D: GaussBlur ===
-                    vk::ImageMemoryBarrier2 FirstBlurBarrier(vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite, vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal, vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, *PreBloomAttachment->GetImage(), SubresourceRange);
-                    vk::ImageMemoryBarrier2 InitGaussBlurBarrier(vk::PipelineStageFlagBits2::eTopOfPipe, vk::AccessFlagBits2::eNone, vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite, vk::ImageLayout::eUndefined, vk::ImageLayout::eGeneral, vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, *GaussBlurAttachment->GetImage(), SubresourceRange);
-                    std::array blurInitBarriers = { FirstBlurBarrier, InitGaussBlurBarrier };
-                    Cmd->pipelineBarrier2(vk::DependencyInfo().setDependencyFlags(vk::DependencyFlagBits::eByRegion).setImageMemoryBarriers(blurInitBarriers));
-
-                    vk::Bool32 bHorizontal = vk::True;
-                    Cmd->bindPipeline(vk::PipelineBindPoint::eCompute, GaussBlurPipeline);
-                    Cmd->pushConstants(GaussBlurPipelineLayout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(vk::Bool32), &bHorizontal);
-                    Cmd->bindDescriptorSets(vk::PipelineBindPoint::eCompute, GaussBlurPipelineLayout, 0, GaussBlurShader->GetDescriptorSets(CurrentFrame), {});
-                    Cmd->dispatch(ssWorkX, ssWorkY, 1);
-
-                    vk::ImageMemoryBarrier2 CopybackSrcBarrier(vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite, vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead, vk::ImageLayout::eGeneral, vk::ImageLayout::eTransferSrcOptimal, vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, *GaussBlurAttachment->GetImage(), SubresourceRange);
-                    vk::ImageMemoryBarrier2 CopybackDstBarrier(vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead, vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite, vk::ImageLayout::eShaderReadOnlyOptimal, vk::ImageLayout::eTransferDstOptimal, vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, *PreBloomAttachment->GetImage(), SubresourceRange);
-                    std::array CopybackBarriers{ CopybackSrcBarrier, CopybackDstBarrier };
-                    Cmd->pipelineBarrier2(vk::DependencyInfo().setDependencyFlags(vk::DependencyFlagBits::eByRegion).setImageMemoryBarriers(CopybackBarriers));
-
-                    vk::ImageCopy CopybackRegion = vk::ImageCopy().setSrcSubresource(vk::ImageSubresourceLayers(vk::ImageAspectFlagBits::eColor, 0, 0, 1)).setDstSubresource(vk::ImageSubresourceLayers(vk::ImageAspectFlagBits::eColor, 0, 0, 1)).setExtent(vk::Extent3D(3840, 2160, 1));
-                    Cmd->copyImage(*GaussBlurAttachment->GetImage(), vk::ImageLayout::eTransferSrcOptimal, *PreBloomAttachment->GetImage(), vk::ImageLayout::eTransferDstOptimal, CopybackRegion);
-
-                    vk::ImageMemoryBarrier2 ResampleBarrier(vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite, vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead, vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eShaderReadOnlyOptimal, vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, *PreBloomAttachment->GetImage(), SubresourceRange);
-                    vk::ImageMemoryBarrier2 RewriteBarrier(vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead, vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite, vk::ImageLayout::eTransferSrcOptimal, vk::ImageLayout::eGeneral, vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, *GaussBlurAttachment->GetImage(), SubresourceRange);
-                    std::array RestoreBarriers{ ResampleBarrier, RewriteBarrier };
-                    Cmd->pipelineBarrier2(vk::DependencyInfo().setDependencyFlags(vk::DependencyFlagBits::eByRegion).setImageMemoryBarriers(RestoreBarriers));
-
-                    bHorizontal = vk::False;
-                    Cmd->pushConstants(GaussBlurPipelineLayout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(vk::Bool32), &bHorizontal);
-                    Cmd->bindDescriptorSets(vk::PipelineBindPoint::eCompute, GaussBlurPipelineLayout, 0, GaussBlurShader->GetDescriptorSets(CurrentFrame), {});
-                    Cmd->dispatch(ssWorkX, ssWorkY, 1);
-
-                    vk::ImageMemoryBarrier2 BlendSampleBarrier(vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite, vk::PipelineStageFlagBits2::eFragmentShader, vk::AccessFlagBits2::eShaderRead, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal, vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, *GaussBlurAttachment->GetImage(), SubresourceRange);
-                    Cmd->pipelineBarrier2(vk::DependencyInfo().setDependencyFlags(vk::DependencyFlagBits::eByRegion).setImageMemoryBarriers(BlendSampleBarrier));
-
-                    // === 阶段 E: Blend ===
-                    vk::ImageMemoryBarrier2 sceneColorInitBarrier(vk::PipelineStageFlagBits2::eTopOfPipe, vk::AccessFlagBits2::eNone, vk::PipelineStageFlagBits2::eColorAttachmentOutput, vk::AccessFlagBits2::eColorAttachmentWrite, vk::ImageLayout::eUndefined, vk::ImageLayout::eColorAttachmentOptimal, vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, *SceneColorAttachment->GetImage(), SubresourceRange);
-                    Cmd->pipelineBarrier2(vk::DependencyInfo().setImageMemoryBarriers(sceneColorInitBarrier));
-
-                    vk::RenderingInfo sceneRenderingInfo = vk::RenderingInfo().setRenderArea(vk::Rect2D({ 0, 0 }, _WindowSize)).setLayerCount(1).setColorAttachments(SceneColorAttachmentInfo);
-
-                    Cmd->beginRendering(sceneRenderingInfo);
-                    Cmd->bindVertexBuffers(0, *QuadOnlyVertexBuffer.GetBuffer(), Offset);
-                    Cmd->bindPipeline(vk::PipelineBindPoint::eGraphics, BlendPipeline);
-                    Cmd->bindDescriptorSets(vk::PipelineBindPoint::eGraphics, BlendPipelineLayout, 0, BlendShader->GetDescriptorSets(CurrentFrame), {});
-
-                    Cmd->setViewport(0, 1, &vpFull);
-                    Cmd->setScissor(0, 1, &scFull);
-                    Cmd->draw(6, 1, 0, 0);
-                    Cmd->endRendering();
-
-                    // 如果是最后一帧，将结果拷贝到主机的 Staging Buffer
                     if (i == AccumulationFrames)
                     {
-                        // Read the accumulated linear HDR before Bloom and display mapping.
-                        vk::ImageMemoryBarrier2 copySrcBarrier(
-                            vk::PipelineStageFlagBits2::eFragmentShader, vk::AccessFlagBits2::eShaderRead,
+                        // No later pass samples History, so read the final
+                        // composite output directly from CaptureBlackHole
+                        // without Bloom or display mapping. Its next task or
+                        // capture pass begins with an Undefined layout barrier.
+                        vk::ImageMemoryBarrier2 readbackBarrier(
+                            vk::PipelineStageFlagBits2::eColorAttachmentOutput, vk::AccessFlagBits2::eColorAttachmentWrite,
                             vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead,
-                            vk::ImageLayout::eShaderReadOnlyOptimal, vk::ImageLayout::eTransferSrcOptimal,
-                            vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, *HistoryAttachment->GetImage(), SubresourceRange);
-                        Cmd->pipelineBarrier2(vk::DependencyInfo().setImageMemoryBarriers(copySrcBarrier));
+                            vk::ImageLayout::eColorAttachmentOptimal, vk::ImageLayout::eTransferSrcOptimal,
+                            vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, *CaptureBlackHole->GetImage(), SubresourceRange);
+                        Cmd->pipelineBarrier2(vk::DependencyInfo().setImageMemoryBarriers(readbackBarrier));
 
-                        // 执行拷贝
-                        vk::BufferImageCopy copyRegion(0, 0, 0, vk::ImageSubresourceLayers(vk::ImageAspectFlagBits::eColor, 0, 0, 1), vk::Offset3D(0, 0, 0), vk::Extent3D(3840, 2160, 1));
-                        Cmd->copyImageToBuffer(*HistoryAttachment->GetImage(), vk::ImageLayout::eTransferSrcOptimal, stagingBuffer, 1, &copyRegion);
-
-                        // 将 History 贴图状态还原，并设置主机内存屏障
-                        vk::ImageMemoryBarrier2 restoreBarrier(
-                            vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead,
-                            vk::PipelineStageFlagBits2::eFragmentShader, vk::AccessFlagBits2::eShaderRead,
-                            vk::ImageLayout::eTransferSrcOptimal, vk::ImageLayout::eShaderReadOnlyOptimal,
-                            vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, *HistoryAttachment->GetImage(), SubresourceRange);
+                        vk::BufferImageCopy copyRegion(0, 0, 0, vk::ImageSubresourceLayers(vk::ImageAspectFlagBits::eColor, 0, 0, 1), vk::Offset3D(0, 0, 0), vk::Extent3D(CaptureExtent.width, CaptureExtent.height, 1));
+                        Cmd->copyImageToBuffer(*CaptureBlackHole->GetImage(), vk::ImageLayout::eTransferSrcOptimal, *stagingBuffer, 1, &copyRegion);
 
                         vk::MemoryBarrier2 hostBarrier(
                             vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
                             vk::PipelineStageFlagBits2::eHost, vk::AccessFlagBits2::eHostRead);
+                        Cmd->pipelineBarrier2(vk::DependencyInfo().setMemoryBarriers(hostBarrier));
+                    }
+                    else
+                    {
+                        // === 更新历史帧缓冲 (时序累积) ===
+                        vk::ImageMemoryBarrier2 PreCopySrcBarrier(
+                            vk::PipelineStageFlagBits2::eColorAttachmentOutput, vk::AccessFlagBits2::eColorAttachmentWrite,
+                            vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead,
+                            vk::ImageLayout::eColorAttachmentOptimal, vk::ImageLayout::eTransferSrcOptimal,
+                            vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, *CaptureBlackHole->GetImage(), SubresourceRange);
+                        vk::ImageMemoryBarrier2 PreCopyDstBarrier(
+                            vk::PipelineStageFlagBits2::eFragmentShader, vk::AccessFlagBits2::eShaderRead,
+                            vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
+                            vk::ImageLayout::eShaderReadOnlyOptimal, vk::ImageLayout::eTransferDstOptimal,
+                            vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, *CaptureHistory->GetImage(), SubresourceRange);
+                        std::array preCopyBarriers{ PreCopySrcBarrier, PreCopyDstBarrier };
+                        Cmd->pipelineBarrier2(vk::DependencyInfo().setDependencyFlags(vk::DependencyFlagBits::eByRegion).setImageMemoryBarriers(preCopyBarriers));
 
-                        Cmd->pipelineBarrier2(vk::DependencyInfo().setMemoryBarriers(hostBarrier).setImageMemoryBarriers(restoreBarrier));
+                        vk::ImageCopy HistoryCopyRegion = vk::ImageCopy()
+                            .setSrcSubresource(vk::ImageSubresourceLayers(vk::ImageAspectFlagBits::eColor, 0, 0, 1))
+                            .setDstSubresource(vk::ImageSubresourceLayers(vk::ImageAspectFlagBits::eColor, 0, 0, 1))
+                            .setExtent(vk::Extent3D(CaptureExtent.width, CaptureExtent.height, 1));
+
+                        Cmd->copyImage(*CaptureBlackHole->GetImage(), vk::ImageLayout::eTransferSrcOptimal,
+                            *CaptureHistory->GetImage(), vk::ImageLayout::eTransferDstOptimal, HistoryCopyRegion);
+
+                        vk::ImageMemoryBarrier2 PostCopyDstBarrier(
+                            vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
+                            vk::PipelineStageFlagBits2::eFragmentShader, vk::AccessFlagBits2::eShaderRead,
+                            vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eShaderReadOnlyOptimal,
+                            vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, *CaptureHistory->GetImage(), SubresourceRange);
+                        Cmd->pipelineBarrier2(vk::DependencyInfo().setImageMemoryBarriers(PostCopyDstBarrier));
                     }
 
-                    Cmd.End();
+                    CheckVulkanResult(Cmd.End(), "Ending screenshot command buffer");
 
-                    // 提交并阻塞等待单次渲染结束
-                    _VulkanContext->ExecuteGraphicsCommands(Cmd);
-                    _VulkanContext->WaitIdle();
+                    // This submits and waits on a fence before the next frame or host readback.
+                    CheckVulkanResult(_VulkanContext->ExecuteGraphicsCommands(Cmd), "Submitting and waiting for screenshot");
                 } // 结束多帧混合循环
 
                 // 5. 保存当前任务的场景线性截图
-                void* data = device.mapMemory(stagingMemory, 0, bufferSize, vk::MemoryMapFlags());
+                const std::size_t pixelCount = static_cast<std::size_t>(CaptureExtent.width) * CaptureExtent.height;
+                auto fp32_pixels = std::make_unique_for_overwrite<float[]>(pixelCount * OutputChannelCount);
+                const auto* fp16_pixels = static_cast<const std::uint16_t*>(
+                    device.mapMemory(*stagingMemory, 0, bufferSize, vk::MemoryMapFlags()));
 
                 // Map scene-linear FP16 RGB to the nonnegative gamut of Radiance RGBE.
                 // W3C CSS Color 4 Y row, matching Common/LinearSrgb.glsl.
                 const glm::vec3 LumaWeights(87098.0f / 409605.0f, 175762.0f / 245763.0f, 12673.0f / 175545.0f);
-                uint16_t* fp16_pixels = static_cast<uint16_t*>(data);
-                float* fp32_pixels = new float[3840 * 2160 * 3]; // HDR 文件通常只存 RGB 三通道
-
-                for (size_t p = 0; p < 3840 * 2160; ++p)
+                for (size_t p = 0; p < pixelCount; ++p)
                 {
-                    glm::vec3 color(glm::unpackHalf1x16(fp16_pixels[p * 4 + 0]),
-                                    glm::unpackHalf1x16(fp16_pixels[p * 4 + 1]),
-                                    glm::unpackHalf1x16(fp16_pixels[p * 4 + 2]));
+                    const auto* pixel = fp16_pixels + p * CaptureChannelCount;
+                    glm::vec3 color(glm::unpackHalf1x16(pixel[0]),
+                                    glm::unpackHalf1x16(pixel[1]),
+                                    glm::unpackHalf1x16(pixel[2]));
                     float minChannel = glm::min(color.r, glm::min(color.g, color.b));
                     if (minChannel < 0.0f)
                     {
@@ -2427,10 +2579,11 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
                         float scale = luma / (luma - minChannel);
                         color = glm::max(glm::vec3(luma) + scale * (color - glm::vec3(luma)), glm::vec3(0.0f));
                     }
-                    fp32_pixels[p * 3 + 0] = color.r;
-                    fp32_pixels[p * 3 + 1] = color.g;
-                    fp32_pixels[p * 3 + 2] = color.b;
+                    fp32_pixels[p * OutputChannelCount + 0] = color.r;
+                    fp32_pixels[p * OutputChannelCount + 1] = color.g;
+                    fp32_pixels[p * OutputChannelCount + 2] = color.b;
                 }
+                device.unmapMemory(*stagingMemory);
 
                 // 文件名拼接（将除FOV以外的所有参量展开，并包含算出的横向跨度 Span）
                 std::string filename = folderName + "/Data_4K_" + std::string(timeStr) + "_" + task.NameSuffix
@@ -2446,42 +2599,34 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
                     + "_Span" + std::to_string(span) + ".hdr";
 
                 // Encode the mapped scene-linear values without a display tone curve.
-                if (stbi_write_hdr(filename.c_str(), 3840, 2160, 3, fp32_pixels))
+                if (stbi_write_hdr(filename.c_str(), static_cast<int>(CaptureExtent.width),
+                                   static_cast<int>(CaptureExtent.height), OutputChannelCount, fp32_pixels.get()))
                     std::cout << "  -> Saved HDR: " << filename << std::endl;
                 else
                     NpgsCoreError("Failed to write screenshot: {}", filename);
-
-                delete[] fp32_pixels;
-                device.unmapMemory(stagingMemory);
 
             } // 结束任务列表的单层遍历
 
             std::cout << "[Screenshot] Batch Capture Completed!" << std::endl;
 
-            // 6. 清理内存并还原初始状态
-            device.destroyBuffer(stagingBuffer);
-            device.freeMemory(stagingMemory);
-
-            _WindowSize = OldWindowSize;
+            // Each capture submission has finished before restoring window state.
             GameArgs = OldGameArgs;
             BlackHoleArgs = OldBlackHoleArgs;
             cfov = Old_cfov;
             _FreeCamera->SetFov(cfov);
 
             ShaderResourceManager->UpdateEntrieBuffer(CurrentFrame, "GameArgs", GameArgs);
-            FGameArgs PrepassArgsRestored = GameArgs;
-            PrepassArgsRestored.Resolution = GameArgs.Resolution * 0.5f;
-            ShaderResourceManager->UpdateEntrieBuffer(CurrentFrame, "GameArgsPrepass", PrepassArgsRestored);
             UploadBlackHoleArgs(CurrentFrame, BlackHoleArgs);
 
-            // 回复正常尺寸的 Attachments 和 Descriptors
-            CreateFramebuffers();
-            CreatePostDescriptors();
+            // Restore the capture shader's window History binding before freeing
+            // its capture images; the next batch binds a fresh CaptureHistory.
+            WriteCompositeHistoryDescriptor(*CaptureCompositeShader, *HistoryAttachment);
+            CaptureHistory.reset();
+            CaptureBlackHole.reset();
             InitHistoryFrame();
             CurrentTime = glfwGetTime();
             LastFrameTime = CurrentTime;
         }
-        // ==== 截图代码植入结束 ====
 
 
 
@@ -3163,10 +3308,13 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
             // 7. Blend Pass: 渲染到 SceneColorAttachment
             {
                 vk::ImageMemoryBarrier2 sceneColorInitBarrier(
-                    bOffscreenImagesUsed ? vk::PipelineStageFlagBits2::eTransfer : vk::PipelineStageFlagBits2::eNone,
-                    bOffscreenImagesUsed ? vk::AccessFlagBits2::eTransferRead : vk::AccessFlagBits2::eNone,
+                    bOffscreenImagesUsed ? (hdrActive ? vk::PipelineStageFlagBits2::eFragmentShader : vk::PipelineStageFlagBits2::eTransfer)
+                                         : vk::PipelineStageFlagBits2::eNone,
+                    bOffscreenImagesUsed ? (hdrActive ? vk::AccessFlagBits2::eShaderRead : vk::AccessFlagBits2::eTransferRead)
+                                         : vk::AccessFlagBits2::eNone,
                     vk::PipelineStageFlagBits2::eColorAttachmentOutput, vk::AccessFlagBits2::eColorAttachmentWrite,
-                    bOffscreenImagesUsed ? vk::ImageLayout::eTransferSrcOptimal : vk::ImageLayout::eUndefined,
+                    bOffscreenImagesUsed ? (hdrActive ? vk::ImageLayout::eShaderReadOnlyOptimal : vk::ImageLayout::eTransferSrcOptimal)
+                                         : vk::ImageLayout::eUndefined,
                     vk::ImageLayout::eColorAttachmentOptimal,
                     vk::QueueFamilyIgnored, vk::QueueFamilyIgnored,
                     *SceneColorAttachment->GetImage(), SubresourceRange
@@ -3180,10 +3328,12 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
 
                 CurrentBuffer->beginRendering(sceneRenderingInfo);
                 CurrentBuffer->bindVertexBuffers(0, *QuadOnlyVertexBuffer.GetBuffer(), Offset);
-                CurrentBuffer->bindPipeline(vk::PipelineBindPoint::eGraphics, BlendPipeline);
+                CurrentBuffer->bindPipeline(vk::PipelineBindPoint::eGraphics, ActiveBlendPipeline);
                 CurrentBuffer->setViewport(0, 1, &FullViewport);
                 CurrentBuffer->setScissor(0, 1, &FullScissor);
-                CurrentBuffer->bindDescriptorSets(vk::PipelineBindPoint::eGraphics, BlendPipelineLayout, 0, BlendShader->GetDescriptorSets(CurrentFrame), {});
+                CurrentBuffer->bindDescriptorSets(vk::PipelineBindPoint::eGraphics, ActiveBlendLayout, 0, BlendShader->GetDescriptorSets(CurrentFrame), {});
+                const auto blendArgs = MakeBlendArgs();
+                CurrentBuffer->pushConstants(ActiveBlendLayout, vk::ShaderStageFlagBits::eFragment, 0, sizeof(blendArgs), &blendArgs);
                 CurrentBuffer->draw(6, 1, 0, 0);
                 CurrentBuffer->endRendering();
             }
@@ -3193,54 +3343,77 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
             {
                 // --- 定义模糊迭代次数 ---
                 // 3 次迭代会降到 1/8 分辨率再升回来，模糊效果会非常明显
+                // At least two passes are required: the ping-pong loop must
+                // consume the first target's written layout (including the HDR
+                // preview's color-attachment layout) so the final target ends
+                // in the transfer layout expected by the final blit and the
+                // next frame's initial barriers.
                 const int blurPasses = 3;
 
                 // --- 准备 Ping-Pong 指针 ---
                 Grt::FColorAttachment* ping = UIBlurPingAttachment.get();
                 Grt::FColorAttachment* pong = UIBlurPongAttachment.get();
 
-                // --- 初始屏障 ---
-                // SceneColor: ColorAttach -> TransferSrc
-                // Ping: Undefined -> TransferDst
-                vk::ImageMemoryBarrier2 sceneToSrcBarrier(
+                // HDR starts the blur with an SDR preview at half resolution;
+                // the scene itself stays linear for the final HDR pass.
+                vk::ImageMemoryBarrier2 sceneReadyBarrier(
                     vk::PipelineStageFlagBits2::eColorAttachmentOutput, vk::AccessFlagBits2::eColorAttachmentWrite,
-                    vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead,
-                    vk::ImageLayout::eColorAttachmentOptimal, vk::ImageLayout::eTransferSrcOptimal,
+                    hdrActive ? vk::PipelineStageFlagBits2::eFragmentShader : vk::PipelineStageFlagBits2::eTransfer,
+                    hdrActive ? vk::AccessFlagBits2::eShaderRead : vk::AccessFlagBits2::eTransferRead,
+                    vk::ImageLayout::eColorAttachmentOptimal,
+                    hdrActive ? vk::ImageLayout::eShaderReadOnlyOptimal : vk::ImageLayout::eTransferSrcOptimal,
                     vk::QueueFamilyIgnored, vk::QueueFamilyIgnored,
                     *SceneColorAttachment->GetImage(), SubresourceRange
                 );
                 vk::ImageMemoryBarrier2 pingToDstBarrier(
                     bOffscreenImagesUsed ? vk::PipelineStageFlagBits2::eTransfer : vk::PipelineStageFlagBits2::eNone,
                     bOffscreenImagesUsed ? vk::AccessFlagBits2::eTransferRead : vk::AccessFlagBits2::eNone,
-                    vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
+                    hdrActive ? vk::PipelineStageFlagBits2::eColorAttachmentOutput : vk::PipelineStageFlagBits2::eTransfer,
+                    hdrActive ? vk::AccessFlagBits2::eColorAttachmentWrite : vk::AccessFlagBits2::eTransferWrite,
                     bOffscreenImagesUsed ? vk::ImageLayout::eTransferSrcOptimal : vk::ImageLayout::eUndefined,
-                    vk::ImageLayout::eTransferDstOptimal,
+                    hdrActive ? vk::ImageLayout::eColorAttachmentOptimal : vk::ImageLayout::eTransferDstOptimal,
                     vk::QueueFamilyIgnored, vk::QueueFamilyIgnored,
                     *ping->GetImage(), SubresourceRange
                 );
-                std::array initialBarriers = { sceneToSrcBarrier, pingToDstBarrier };
+                std::array initialBarriers = { sceneReadyBarrier, pingToDstBarrier };
                 CurrentBuffer->pipelineBarrier2(vk::DependencyInfo().setImageMemoryBarriers(initialBarriers));
 
                 // --- 第一次降采样 (Full -> Half) ---
                 vk::ImageBlit blit = {};
                 blit.srcSubresource = { vk::ImageAspectFlagBits::eColor, 0, 0, 1 };
-                blit.srcOffsets[1] = vk::Offset3D{ (int32_t)_WindowSize.width, (int32_t)_WindowSize.height, 1 };
                 blit.dstSubresource = { vk::ImageAspectFlagBits::eColor, 0, 0, 1 };
-                blit.dstOffsets[1] = vk::Offset3D{ (int32_t)std::max(1u, _WindowSize.width / 2), (int32_t)std::max(1u, _WindowSize.height / 2), 1 };
-                CurrentBuffer->blitImage(
-                    *SceneColorAttachment->GetImage(), vk::ImageLayout::eTransferSrcOptimal,
-                    *ping->GetImage(), vk::ImageLayout::eTransferDstOptimal,
-                    blit, vk::Filter::eLinear
-                );
+                // The HDR preview target is the scene extent halved with
+                // integer truncation (rounded down, clamped to at least 1).
+                const vk::Extent2D halfSize{std::max(1u, _WindowSize.width / 2), std::max(1u, _WindowSize.height / 2)};
+                if (hdrActive)
+                {
+                    const auto hdrArgs = MakeHdrArgs();
+                    CurrentBuffer->pushConstants(HdrPreviewPipelineLayout, vk::ShaderStageFlagBits::eFragment,
+                                                 0, sizeof(hdrArgs), &hdrArgs);
+                    DrawHdrFullscreen(*CurrentBuffer, halfSize, *ping->GetImageView(),
+                                      HdrPreviewPipeline, HdrPreviewPipelineLayout, *HdrPreviewShader);
+                }
+                else
+                {
+                    blit.srcOffsets[1] = vk::Offset3D{int32_t(_WindowSize.width), int32_t(_WindowSize.height), 1};
+                    blit.dstOffsets[1] = vk::Offset3D{int32_t(halfSize.width), int32_t(halfSize.height), 1};
+                    CurrentBuffer->blitImage(
+                        *SceneColorAttachment->GetImage(), vk::ImageLayout::eTransferSrcOptimal,
+                        *ping->GetImage(), vk::ImageLayout::eTransferDstOptimal,
+                        blit, vk::Filter::eLinear
+                    );
+                }
 
                 // --- 循环降采样 (Ping-Pong) ---
                 for (int i = 1; i < blurPasses; ++i)
                 {
-                    // 屏障: ping(Dst->Src), pong(Undefined/PrevState->Dst)
+                    const bool previewWritten = hdrActive && i == 1;
                     vk::ImageMemoryBarrier2 pingToSrcBarrier(
-                        vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
+                        previewWritten ? vk::PipelineStageFlagBits2::eColorAttachmentOutput : vk::PipelineStageFlagBits2::eTransfer,
+                        previewWritten ? vk::AccessFlagBits2::eColorAttachmentWrite : vk::AccessFlagBits2::eTransferWrite,
                         vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead,
-                        vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eTransferSrcOptimal,
+                        previewWritten ? vk::ImageLayout::eColorAttachmentOptimal : vk::ImageLayout::eTransferDstOptimal,
+                        vk::ImageLayout::eTransferSrcOptimal,
                         vk::QueueFamilyIgnored, vk::QueueFamilyIgnored,
                         *ping->GetImage(), SubresourceRange
                     );
@@ -3342,7 +3515,9 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
                 CurrentBuffer->pipelineBarrier2(vk::DependencyInfo().setImageMemoryBarriers(uiBlurReadyBarrier));
             }
 
-            // 9. Copy Scene to Swapchain
+            const vk::Image swapchainImage = _VulkanContext->GetSwapchainImage(ImageIndex);
+            const vk::ImageView swapchainView = _VulkanContext->GetSwapchainImageView(ImageIndex);
+            if (!hdrActive)
             {
                 vk::ImageMemoryBarrier2 swapchainCopyDstBarrier(
                     // Link the acquired-image semaphore wait to the layout
@@ -3351,7 +3526,7 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
                     vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
                     vk::ImageLayout::eUndefined, vk::ImageLayout::eTransferDstOptimal,
                     vk::QueueFamilyIgnored, vk::QueueFamilyIgnored,
-                    _VulkanContext->GetSwapchainImage(ImageIndex), SubresourceRange
+                    swapchainImage, SubresourceRange
                 );
                 CurrentBuffer->pipelineBarrier2(vk::DependencyInfo().setImageMemoryBarriers(swapchainCopyDstBarrier));
 
@@ -3362,27 +3537,34 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
 
                 CurrentBuffer->copyImage(
                     *SceneColorAttachment->GetImage(), vk::ImageLayout::eTransferSrcOptimal,
-                    _VulkanContext->GetSwapchainImage(ImageIndex), vk::ImageLayout::eTransferDstOptimal,
+                    swapchainImage, vk::ImageLayout::eTransferDstOptimal,
                     copyRegion
                 );
             }
 
-            // 10. UI Render Pass (on top of Swapchain)
+            // SDR draws UI over the swapchain copy. HDR draws to a transparent
+            // layer so the scene and UI can be combined in linear display light.
             {
                 vk::ImageMemoryBarrier2 swapchainUIBarrier(
-                    vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
+                    hdrActive ? (bOffscreenImagesUsed ? vk::PipelineStageFlagBits2::eFragmentShader : vk::PipelineStageFlagBits2::eNone)
+                              : vk::PipelineStageFlagBits2::eTransfer,
+                    hdrActive ? (bOffscreenImagesUsed ? vk::AccessFlagBits2::eShaderRead : vk::AccessFlagBits2::eNone)
+                              : vk::AccessFlagBits2::eTransferWrite,
                     vk::PipelineStageFlagBits2::eColorAttachmentOutput,
                     vk::AccessFlagBits2::eColorAttachmentRead | vk::AccessFlagBits2::eColorAttachmentWrite,
-                    vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eColorAttachmentOptimal,
+                    hdrActive ? (bOffscreenImagesUsed ? vk::ImageLayout::eShaderReadOnlyOptimal : vk::ImageLayout::eUndefined)
+                              : vk::ImageLayout::eTransferDstOptimal,
+                    vk::ImageLayout::eColorAttachmentOptimal,
                     vk::QueueFamilyIgnored, vk::QueueFamilyIgnored,
-                    _VulkanContext->GetSwapchainImage(ImageIndex), SubresourceRange
+                    hdrActive ? vk::Image(*HdrUiAttachment->GetImage()) : swapchainImage, SubresourceRange
                 );
                 CurrentBuffer->pipelineBarrier2(vk::DependencyInfo().setImageMemoryBarriers(swapchainUIBarrier));
 
                 vk::RenderingAttachmentInfo uiAttachmentInfo = vk::RenderingAttachmentInfo()
-                    .setImageView(_VulkanContext->GetSwapchainImageView(ImageIndex))
+                    .setImageView(hdrActive ? vk::ImageView(*HdrUiAttachment->GetImageView()) : swapchainView)
                     .setImageLayout(vk::ImageLayout::eColorAttachmentOptimal)
-                    .setLoadOp(vk::AttachmentLoadOp::eLoad)
+                    .setLoadOp(hdrActive ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad)
+                    .setClearValue(vk::ClearValue(vk::ClearColorValue(std::array<float, 4>{})))
                     .setStoreOp(vk::AttachmentStoreOp::eStore);
 
                 vk::RenderingInfo uiRenderingInfo = vk::RenderingInfo()
@@ -3396,7 +3578,26 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
                 CurrentBuffer->endRendering();
             }
 
-            // 11. Final Present Barrier
+            if (hdrActive)
+            {
+                const std::array hdrReady{
+                    vk::ImageMemoryBarrier2(vk::PipelineStageFlagBits2::eColorAttachmentOutput, vk::AccessFlagBits2::eColorAttachmentWrite,
+                        vk::PipelineStageFlagBits2::eFragmentShader, vk::AccessFlagBits2::eShaderRead,
+                        vk::ImageLayout::eColorAttachmentOptimal, vk::ImageLayout::eShaderReadOnlyOptimal,
+                        vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, *HdrUiAttachment->GetImage(), SubresourceRange),
+                    vk::ImageMemoryBarrier2(vk::PipelineStageFlagBits2::eAllCommands, vk::AccessFlagBits2::eNone,
+                        vk::PipelineStageFlagBits2::eColorAttachmentOutput, vk::AccessFlagBits2::eColorAttachmentWrite,
+                        vk::ImageLayout::eUndefined, vk::ImageLayout::eColorAttachmentOptimal,
+                        vk::QueueFamilyIgnored, vk::QueueFamilyIgnored, swapchainImage, SubresourceRange)
+                };
+                CurrentBuffer->pipelineBarrier2(vk::DependencyInfo().setImageMemoryBarriers(hdrReady));
+                const auto hdrArgs = MakeHdrArgs();
+                CurrentBuffer->pushConstants(HdrPresentPipelineLayout, vk::ShaderStageFlagBits::eFragment,
+                                             0, sizeof(hdrArgs), &hdrArgs);
+                DrawHdrFullscreen(*CurrentBuffer, _WindowSize, swapchainView,
+                                  HdrPresentPipeline, HdrPresentPipelineLayout, *HdrPresentShader);
+            }
+
             vk::ImageMemoryBarrier2 PresentBarrier(
                 vk::PipelineStageFlagBits2::eColorAttachmentOutput,
                 vk::AccessFlagBits2::eColorAttachmentWrite,
@@ -3406,7 +3607,7 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
                 vk::ImageLayout::ePresentSrcKHR,
                 vk::QueueFamilyIgnored,
                 vk::QueueFamilyIgnored,
-                _VulkanContext->GetSwapchainImage(ImageIndex),
+                swapchainImage,
                 SubresourceRange);
 
             vk::DependencyInfo PresentDependencyInfo = vk::DependencyInfo()
@@ -3485,10 +3686,6 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
             if (PreviousFrameFence)
                 CheckVulkanResult(PreviousFrameFence->Wait(), "Waiting to update disk descriptors");
             g_DiskStateChanged = false;
-            auto* AssetManager = Art::FAssetManager::GetInstance();
-            auto* PrepassShader = AssetManager->GetAsset<Art::FShader>("BlackHolePrepass");
-            auto* CompositeShader = AssetManager->GetAsset<Art::FShader>("BlackHoleComposite");
-
             Art::FTexture2D* Tex = nullptr;
             if (g_CurrentDiskState == -1)
             {
@@ -3501,12 +3698,15 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
 
             if (Tex && PrepassShader && CompositeShader)
             {
+                DiskTexture = Tex;
                 std::vector<vk::DescriptorImageInfo> UpdateImageInfos;
                 UpdateImageInfos.push_back(Tex->CreateDescriptorImageInfo(*g_GlobalSampler));
 
                 // 将最新选择的图片更新到 Binding 9 中
                 PrepassShader->WriteSharedDescriptors(1, 9, vk::DescriptorType::eCombinedImageSampler, UpdateImageInfos);
                 CompositeShader->WriteSharedDescriptors(1, 9, vk::DescriptorType::eCombinedImageSampler, UpdateImageInfos);
+                if (CaptureCompositeShader)
+                    CaptureCompositeShader->WriteSharedDescriptors(1, 9, vk::DescriptorType::eCombinedImageSampler, UpdateImageInfos);
             }
         }
         // =====================================================================
@@ -3637,18 +3837,19 @@ bool FApplication::InitializeWindow(bool measurementWindow)
     {
         InitializeInputCallbacks();
     }
+    constexpr auto kInitialWsiTimeout = std::chrono::seconds(15);
     const auto WaitForInitialFramebuffer = [&]()
     {
         if (!measurementWindow)
             return WaitForDrawableFramebuffer();
-        const auto Deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        const auto Deadline = std::chrono::steady_clock::now() + kInitialWsiTimeout;
         while (!WaitForDrawableFramebuffer(false))
         {
             if (glfwWindowShouldClose(_Window))
                 return false;
             if (std::chrono::steady_clock::now() >= Deadline)
                 throw std::runtime_error("timed out waiting for the first drawable framebuffer");
-            glfwWaitEventsTimeout(0.1);
+            glfwWaitEventsTimeout(kWsiRetryWaitSeconds);
         }
         return true;
     };
@@ -3671,6 +3872,14 @@ bool FApplication::InitializeWindow(bool measurementWindow)
     {
         _VulkanContext->AddInstanceExtension(Extensions[i]);
     }
+
+    const auto instanceExtensions = vk::enumerateInstanceExtensionProperties();
+    const bool swapchainColorspace = std::any_of(instanceExtensions.begin(), instanceExtensions.end(), [](const auto& extension)
+    {
+        return std::strcmp(extension.extensionName, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME) == 0;
+    });
+    if (swapchainColorspace)
+        _VulkanContext->AddInstanceExtension(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
 
     _VulkanContext->AddDeviceExtension(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
 
@@ -3701,8 +3910,30 @@ bool FApplication::InitializeWindow(bool measurementWindow)
     CheckVulkanResult(_VulkanContext->CreateDevice(0), "Creating Vulkan device");
     if (!WaitForInitialFramebuffer())
         throw std::runtime_error("Window closed before a drawable framebuffer became available.");
-    CheckFramebufferPixelLimit();
-    CheckVulkanResult(_VulkanContext->CreateSwapchain(_FramebufferSize, _bEnableVSync), "Creating swapchain");
+    const auto SwapchainDeadline = std::chrono::steady_clock::now() + kInitialWsiTimeout;
+    for (;;)
+    {
+        CheckFramebufferPixelLimit();
+        const auto Result = _VulkanContext->CreateSwapchain(_FramebufferSize, _bEnableVSync);
+        if (!CanRetrySwapchain(Result))
+        {
+            CheckVulkanResult(Result, "Creating swapchain");
+            break;
+        }
+
+        do
+        {
+            if (glfwWindowShouldClose(_Window))
+                throw std::runtime_error("Window closed before a swapchain could be created.");
+            if (std::chrono::steady_clock::now() >= SwapchainDeadline)
+                throw std::runtime_error("Timed out retrying initial swapchain creation: " + vk::to_string(Result));
+            glfwWaitEventsTimeout(kWsiRetryWaitSeconds);
+        } while (!WaitForDrawableFramebuffer(false));
+    }
+    _CameraOptics.SdrAvailable = _VulkanContext->GetSdrSurfaceFormat().format != vk::Format::eUndefined;
+    _CameraOptics.ScRgbAvailable = _VulkanContext->GetHdrSurfaceFormat(vk::ColorSpaceKHR::eExtendedSrgbLinearEXT).has_value();
+    _CameraOptics.Hdr10Available = _VulkanContext->GetHdrSurfaceFormat(vk::ColorSpaceKHR::eHdr10St2084EXT).has_value();
+    _CameraOptics.RequestedOutput = DisplayOutput(_VulkanContext->GetSwapchainCreateInfo().imageColorSpace);
     _WindowSize = _VulkanContext->GetSwapchainCreateInfo().imageExtent;
     _bFramebufferResized = false;
     int logicalWidth = 0, logicalHeight = 0, framebufferWidth = 0, framebufferHeight = 0;
@@ -3736,6 +3967,7 @@ void FApplication::InitializeInputCallbacks()
         app->_bFirstMouse = app->_bFirstMouseRight = true;
         if (!focused)
         {
+            System::UI::UIContext::Get().CancelCapture();
             app->_bLeftMousePressedInWorld = app->_bIsDraggingInWorld = false;
             app->_bRightMousePressedInWorld = app->_bIsDraggingRightInWorld = false;
             app->SetCursorMode(false);
@@ -3795,12 +4027,15 @@ void FApplication::CheckFramebufferPixelLimit() const
                      static_cast<std::uint32_t>(std::max(height, 0))}, _SmokeMaxPixels);
 }
 
-void FApplication::RebuildSwapchain()
+bool FApplication::RebuildSwapchain()
 {
     CheckFramebufferPixelLimit();
     CheckVulkanResult(_VulkanContext->WaitIdle(), "Waiting to rebuild swapchain");
     _VulkanContext->SetFramebufferSize(_FramebufferSize);
-    CheckVulkanResult(_VulkanContext->RecreateSwapchain(), "Rebuilding swapchain");
+    const auto result = _VulkanContext->RecreateSwapchain();
+    if (CanRetrySwapchain(result))
+        return false; // Keep the resize pending and do not acquire from a possibly retired chain.
+    CheckVulkanResult(result, "Rebuilding swapchain");
     _WindowSize = _VulkanContext->GetSwapchainCreateInfo().imageExtent;
     _bFramebufferResized = false;
     ++_SwapchainRebuildCount;
@@ -3808,6 +4043,7 @@ void FApplication::RebuildSwapchain()
         _SwapchainRebuildCount, _FramebufferSize.width, _FramebufferSize.height,
         _WindowSize.width, _WindowSize.height);
     LastFrameTime = glfwGetTime();
+    return true;
 }
 
 

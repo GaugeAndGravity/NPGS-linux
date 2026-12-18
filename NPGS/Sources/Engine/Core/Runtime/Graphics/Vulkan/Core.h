@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -25,6 +26,9 @@ private:
     };
 
 public:
+    // Swapchain callbacks must not modify callback registration or re-enter
+    // the WSI lifecycle; they run while WSI state and callback lists are owned
+    // by Core.
     void AddCreateDeviceCallback(const std::string& Name, const std::function<void()>& Callback);
     void AddDestroyDeviceCallback(const std::string& Name, const std::function<void()>& Callback);
     void AddCreateSwapchainCallback(const std::string& Name, const std::function<void()>& Callback);
@@ -50,17 +54,37 @@ public:
     // Terminal, explicit teardown before main returns / layer globals disappear.
     vk::Result Shutdown() noexcept;
     bool IsShutdown() const noexcept;
+    // Takes ownership. Keep the native window/display alive through release.
     void SetSurface(vk::SurfaceKHR Surface);
     // Call before destroying the native window/display. Keeps device/VMA alive.
     vk::Result ReleaseSurface() noexcept;
     // Framebuffer pixels, not logical window coordinates. Zero suspends WSI.
     void SetFramebufferSize(vk::Extent2D Extent);
+    // On eNotReady/eErrorOutOfDateKHR, retry this call with the original request.
+    // A non-success vk::Result retains the installed configuration for RecreateSwapchain;
+    // the previous chain is retired only if passed to vkCreateSwapchainKHR.
+    // A creation callback exception does not roll back installation and forbids further presentation.
     vk::Result SetSurfaceFormat(const vk::SurfaceFormatKHR& SurfaceFormat);
+    // Returns a format usable for both the SDR swapchain output path and the
+    // SDR scene/UI format requirements, or eUndefined when SDR is unavailable.
+    vk::SurfaceFormatKHR GetSdrSurfaceFormat() const;
+    // Returns the preferred format for the HDR color space satisfying the swapchain, RGBA16F scene,
+    // and UI layer format requirements (the SDR format when available, otherwise
+    // RGBA8 UNORM), or nullopt when HDR is unavailable.
+    std::optional<vk::SurfaceFormatKHR> GetHdrSurfaceFormat(vk::ColorSpaceKHR ColorSpace) const;
     vk::Result CreateSwapchain(vk::Extent2D Extent, bool bLimitFps, vk::SwapchainCreateFlagsKHR Flags);
+    // Retries rebuild the last installed configuration, even after a failed
+    // rebuild retired the previous chain.
     vk::Result RecreateSwapchain();
 
+    // SwapImage and the current-swapchain PresentImage overload require an
+    // installed swapchain whose create callbacks have all completed normally.
+    // Callback exceptions do not roll back installation or retirement, leave
+    // the chain outside the normal WSI contract, and must not be retried as
+    // ordinary vk::Result failures.
     vk::Result SwapImage(vk::Semaphore Semaphore);
     vk::Result PresentImage(const vk::PresentInfoKHR& PresentInfo);
+    // Uses the current swapchain and acquired image; same prerequisites as SwapImage.
     vk::Result PresentImage(vk::Semaphore Semaphore);
     vk::Result WaitIdle() const;
 
@@ -122,7 +146,11 @@ private:
                                         bool bEnableComputeQueue, FQueueFamilyIndicesComplex& Indices);
 
     vk::Result ObtainPhysicalDeviceSurfaceFormats();
-    vk::Result CreateSwapchainInternal();
+    vk::Result RecreateSwapchainInternal(const std::optional<vk::SurfaceFormatKHR>& OverrideSurfaceFormat);
+    vk::Result CreateSwapchainInternal(const vk::SwapchainCreateInfoKHR& CreateInfo,
+                                       vk::SwapchainKHR& OutSwapchain,
+                                       std::vector<vk::Image>& OutImages,
+                                       std::vector<vk::ImageView>& OutImageViews);
     vk::Result InitializeVmaAllocator();
     vk::Result ReleaseSurfaceInternal(bool bWaitForDevice) noexcept;
 
@@ -135,9 +163,15 @@ private:
     std::vector<const char*>           _InstanceLayers;
     std::vector<const char*>           _InstanceExtensions;
     std::vector<const char*>           _DeviceExtensions;
+    // Actual VK_EXT_swapchain_colorspace state of the created instance.
+    // Recorded only when instance creation succeeds and cleared when the
+    // instance is destroyed; later request-list edits do not affect it.
+    bool                               _bSwapchainColorspaceEnabled{ false };
 
     std::vector<vk::PhysicalDevice>    _AvailablePhysicalDevices;
     std::vector<vk::SurfaceFormatKHR>  _AvailableSurfaceFormats;
+    vk::SurfaceFormatKHR               _SdrSurfaceFormat{ vk::Format::eUndefined, vk::ColorSpaceKHR::eSrgbNonlinear };
+    std::vector<vk::SurfaceFormatKHR> _HdrSurfaceFormats;
     std::vector<vk::Image>             _SwapchainImages;
     std::vector<vk::ImageView>         _SwapchainImageViews;
 

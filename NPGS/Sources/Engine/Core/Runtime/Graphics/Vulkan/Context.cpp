@@ -179,18 +179,24 @@ void FVulkanContext::RemoveRegisteredCallbacks()
 vk::Result FVulkanContext::ExecuteGraphicsCommands(vk::CommandBuffer CommandBuffer) const
 {
     FVulkanFence Fence(_VulkanCore->GetDevice());
-    vk::Result Result;
-    if ((Result = SubmitCommandBufferToGraphics(CommandBuffer, *Fence)) == vk::Result::eSuccess)
-    {
-        return Fence.Wait();
-    }
-    else
+    // The base stores the creation result; FVulkanFence::GetStatus polls Vulkan.
+    if (!Fence.IsValid())
+        return static_cast<const FVulkanFence::Base&>(Fence).GetStatus();
+
+    if (const auto Result = SubmitCommandBufferToGraphics(CommandBuffer, *Fence); Result != vk::Result::eSuccess)
     {
         NpgsCoreError("Failed to execute graphics command: {}", vk::to_string(Result));
         return Result;
     }
 
-    return vk::Result::eSuccess;
+    const auto Result = Fence.Wait();
+    if (Result != vk::Result::eSuccess)
+    {
+        // A failed wait does not establish that the submission is finished.
+        // Drain it before releasing the fence or returning to the caller.
+        WaitIdle();
+    }
+    return Result;
 }
 
 vk::Result FVulkanContext::ExecutePresentCommands(vk::CommandBuffer CommandBuffer) const

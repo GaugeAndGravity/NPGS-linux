@@ -1,4 +1,15 @@
 file(STRINGS "${MANIFEST}" _files)
+# Check the runtime entry points independently of the build-generated manifest.
+foreach(_shader IN ITEMS
+    HdrPreview.frag.spv
+    HdrPresent.frag.spv
+    BlackHole_composite_capture.frag.spv
+    BlackHole_composite_capture_manual_luminance.frag.spv)
+    if(NOT EXISTS "${RESOURCE_DIR}/Assets/Shaders/${_shader}")
+        message(FATAL_ERROR "Missing required HDR or capture shader: ${_shader}")
+    endif()
+endforeach()
+
 file(GLOB_RECURSE _bundled_fonts "${RESOURCE_DIR}/*.ttf" "${RESOURCE_DIR}/*.otf"
     "${RESOURCE_DIR}/*.ttc" "${RESOURCE_DIR}/Assets/Fonts/*")
 if(_bundled_fonts)

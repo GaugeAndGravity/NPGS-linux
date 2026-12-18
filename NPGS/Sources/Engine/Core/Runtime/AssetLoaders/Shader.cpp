@@ -177,7 +177,13 @@ FShader& FShader::operator=(FShader&& Other) noexcept
 
 std::vector<vk::PipelineShaderStageCreateInfo> FShader::CreateShaderStageCreateInfo() const
 {
+    if (_ShaderModules.empty())
+    {
+        throw std::runtime_error("Cannot create pipeline shader stages: shader has no loaded modules.");
+    }
+
     std::vector<vk::PipelineShaderStageCreateInfo> ShaderStageCreateInfos;
+    ShaderStageCreateInfos.reserve(_ShaderModules.size());
     for (const auto& [Stage, ShaderModule] : _ShaderModules)
     {
         vk::PipelineShaderStageCreateInfo ShaderStageCreateInfo({}, Stage, *ShaderModule, "main");
@@ -217,14 +223,18 @@ void FShader::InitializeShaders(const std::vector<std::string>& ShaderFiles, con
 {
     for (const auto& Filename : ShaderFiles)
     {
-        FShaderInfo ShaderInfo = LoadShader(GetAssetFullPath(EAssetType::kShader, Filename));
-        if (ShaderInfo.Code.empty())
-        {
-            return;
-        }
+        const std::string ShaderPath = GetAssetFullPath(EAssetType::kShader, Filename);
+        FShaderInfo ShaderInfo = LoadShader(ShaderPath);
 
         vk::ShaderModuleCreateInfo ShaderModuleCreateInfo({}, ShaderInfo.Code);
         Graphics::FVulkanShaderModule ShaderModule(ShaderModuleCreateInfo);
+        const vk::Result Status = ShaderModule.GetStatus();
+        if (Status != vk::Result::eSuccess || !ShaderModule.IsValid())
+        {
+            throw std::runtime_error(std::format(
+                "Failed to create shader module for \"{}\": {}",
+                ShaderPath, Status != vk::Result::eSuccess ? vk::to_string(Status) : "null handle"));
+        }
         _ShaderModules.emplace_back(ShaderInfo.Stage, std::move(ShaderModule));
 
         ReflectShader(ShaderInfo, ResourceInfo);
@@ -235,25 +245,38 @@ FShader::FShaderInfo FShader::LoadShader(const std::string& Filename)
 {
     if (!std::filesystem::exists(Filename))
     {
-        NpgsCoreError("Failed to load shader: \"{}\": No such file or directory.", Filename);
-        return {};
+        throw std::runtime_error(std::format("Failed to load shader: \"{}\": No such file or directory.", Filename));
     }
 
     std::ifstream ShaderFile(Filename, std::ios::ate | std::ios::binary);
     if (!ShaderFile.is_open())
     {
-        NpgsCoreError("Failed to open shader: \"{}\": Access denied.", Filename);
-        return {};
+        throw std::runtime_error(std::format("Failed to open shader: \"{}\": Access denied.", Filename));
     }
 
-    std::size_t FileSize = static_cast<std::size_t>(ShaderFile.tellg());
+    const std::streampos EndPos = ShaderFile.tellg();
+    if (EndPos <= 0)
+    {
+        throw std::runtime_error(std::format("Failed to load shader: \"{}\": empty or unreadable SPIR-V file.", Filename));
+    }
+    const std::size_t FileSize = static_cast<std::size_t>(EndPos);
+    if (FileSize % sizeof(std::uint32_t) != 0)
+    {
+        throw std::runtime_error(std::format(
+            "Failed to load shader: \"{}\": SPIR-V byte size {} is not a multiple of 4.", Filename, FileSize));
+    }
+
     std::vector<std::uint32_t> ShaderCode(FileSize / sizeof(std::uint32_t));
     ShaderFile.seekg(0);
     ShaderFile.read(reinterpret_cast<char*>(ShaderCode.data()), static_cast<std::streamsize>(FileSize));
+    if (!ShaderFile)
+    {
+        throw std::runtime_error(std::format("Failed to read shader: \"{}\".", Filename));
+    }
     ShaderFile.close();
 
     vk::ShaderStageFlagBits Stage = GetShaderStageFromFilename(Filename);
-    return { ShaderCode, Stage };
+    return { std::move(ShaderCode), Stage };
 }
 
 void FShader::ReflectShader(const FShaderInfo& ShaderInfo, const FResourceInfo& ResourceInfo)

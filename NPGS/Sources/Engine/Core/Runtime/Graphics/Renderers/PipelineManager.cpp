@@ -1,8 +1,12 @@
 #include "PipelineManager.h"
 
 #include <algorithm>
+#include <format>
 #include <functional>
+#include <stdexcept>
 #include <utility>
+
+#include <vulkan/vulkan_to_string.hpp>
 
 #include "Engine/Core/Runtime/AssetLoaders/AssetManager.h"
 #include "Engine/Core/Runtime/AssetLoaders/Shader.h"
@@ -11,6 +15,31 @@
 _NPGS_BEGIN
 _RUNTIME_BEGIN
 _GRAPHICS_BEGIN
+
+namespace
+{
+    void CheckPipelineLayoutValid(const FVulkanPipelineLayout& Layout, const std::string& PipelineName)
+    {
+        const vk::Result Status = Layout.GetStatus();
+        if (Status != vk::Result::eSuccess || !Layout.IsValid())
+        {
+            throw std::runtime_error(std::format(
+                "Failed to create pipeline layout for pipeline '{}': {}",
+                PipelineName, Status != vk::Result::eSuccess ? vk::to_string(Status) : "null handle"));
+        }
+    }
+
+    void CheckPipelineValid(const FVulkanPipeline& Pipeline, const char* Type, const std::string& PipelineName)
+    {
+        const vk::Result Status = Pipeline.GetStatus();
+        if (Status != vk::Result::eSuccess || !Pipeline.IsValid())
+        {
+            throw std::runtime_error(std::format(
+                "Failed to create {} pipeline '{}': {}",
+                Type, PipelineName, Status != vk::Result::eSuccess ? vk::to_string(Status) : "null handle"));
+        }
+    }
+}
 
 FPipelineManager::FPipelineManager()
 {
@@ -47,9 +76,12 @@ void FPipelineManager::CreateGraphicsPipeline(const std::string& PipelineName, c
     {
         GraphicsPipelineCreateInfoPack.Update();
         FVulkanPipelineLayout PipelineLayout(GraphicsPipelineCreateInfoPack.GraphicsPipelineCreateInfo.layout, "Pipeline layout");
-        _PipelineLayouts.emplace(PipelineName, std::move(PipelineLayout));
+        CheckPipelineLayoutValid(PipelineLayout, PipelineName);
 
         FVulkanPipeline Pipeline(GraphicsPipelineCreateInfoPack);
+        CheckPipelineValid(Pipeline, "graphics", PipelineName);
+
+        _PipelineLayouts.emplace(PipelineName, std::move(PipelineLayout));
         _Pipelines.emplace(PipelineName, std::move(Pipeline));
 
         RegisterCallback(PipelineName, EPipelineType::kGraphics);
@@ -64,18 +96,21 @@ void FPipelineManager::CreateGraphicsPipeline(const std::string& PipelineName, c
     PipelineLayoutCreateInfo.setPushConstantRanges(PushConstantRanges);
 
     FVulkanPipelineLayout PipelineLayout(PipelineLayoutCreateInfo);
+    CheckPipelineLayoutValid(PipelineLayout, PipelineName);
     GraphicsPipelineCreateInfoPack.GraphicsPipelineCreateInfo.setLayout(*PipelineLayout);
     GraphicsPipelineCreateInfoPack.ShaderStages = Shader->CreateShaderStageCreateInfo();
-    _PipelineLayouts.emplace(PipelineName, std::move(PipelineLayout));
 
     GraphicsPipelineCreateInfoPack.VertexInputBindings.clear();
     GraphicsPipelineCreateInfoPack.VertexInputBindings.append_range(Shader->GetVertexInputBindings());
     GraphicsPipelineCreateInfoPack.VertexInputAttributes.clear();
     GraphicsPipelineCreateInfoPack.VertexInputAttributes.append_range(Shader->GetVertexInputAttributes());
     GraphicsPipelineCreateInfoPack.Update();
-    _GraphicsPipelineCreateInfoPacks.emplace(PipelineName, GraphicsPipelineCreateInfoPack);
 
     FVulkanPipeline Pipeline(GraphicsPipelineCreateInfoPack);
+    CheckPipelineValid(Pipeline, "graphics", PipelineName);
+
+    _PipelineLayouts.emplace(PipelineName, std::move(PipelineLayout));
+    _GraphicsPipelineCreateInfoPacks.emplace(PipelineName, GraphicsPipelineCreateInfoPack);
     _Pipelines.emplace(PipelineName, std::move(Pipeline));
 
     RegisterCallback(PipelineName, EPipelineType::kGraphics);
@@ -93,9 +128,12 @@ void FPipelineManager::CreateComputePipeline(const std::string& PipelineName, co
     if (ShaderName == "" && ComputePipelineCreateInfo != nullptr)
     {
         FVulkanPipelineLayout PipelineLayout(ComputePipelineCreateInfo->layout, "Pipeline layout");
-        _PipelineLayouts.emplace(PipelineName, std::move(PipelineLayout));
+        CheckPipelineLayoutValid(PipelineLayout, PipelineName);
 
         FVulkanPipeline Pipeline(*ComputePipelineCreateInfo);
+        CheckPipelineValid(Pipeline, "compute", PipelineName);
+
+        _PipelineLayouts.emplace(PipelineName, std::move(PipelineLayout));
         _Pipelines.emplace(PipelineName, std::move(Pipeline));
 
         RegisterCallback(PipelineName, EPipelineType::kCompute);
@@ -103,8 +141,9 @@ void FPipelineManager::CreateComputePipeline(const std::string& PipelineName, co
         return;
     }
 
-    ComputePipelineCreateInfo = ComputePipelineCreateInfo == nullptr
-                              ? new vk::ComputePipelineCreateInfo() : ComputePipelineCreateInfo;
+    vk::ComputePipelineCreateInfo DefaultCreateInfo;
+    if (!ComputePipelineCreateInfo)
+        ComputePipelineCreateInfo = &DefaultCreateInfo;
 
     vk::PipelineLayoutCreateInfo PipelineLayoutCreateInfo;
     auto NativeArray = Shader->GetDescriptorSetLayouts();
@@ -113,13 +152,15 @@ void FPipelineManager::CreateComputePipeline(const std::string& PipelineName, co
     PipelineLayoutCreateInfo.setPushConstantRanges(PushConstantRanges);
 
     FVulkanPipelineLayout PipelineLayout(PipelineLayoutCreateInfo);
+    CheckPipelineLayoutValid(PipelineLayout, PipelineName);
     ComputePipelineCreateInfo->setLayout(*PipelineLayout);
     ComputePipelineCreateInfo->setStage(Shader->CreateShaderStageCreateInfo().front());
-    _PipelineLayouts.emplace(PipelineName, std::move(PipelineLayout));
-
-    _ComputePipelineCreateInfos.emplace(PipelineName, *ComputePipelineCreateInfo);
 
     FVulkanPipeline Pipeline(*ComputePipelineCreateInfo);
+    CheckPipelineValid(Pipeline, "compute", PipelineName);
+
+    _PipelineLayouts.emplace(PipelineName, std::move(PipelineLayout));
+    _ComputePipelineCreateInfos.emplace(PipelineName, *ComputePipelineCreateInfo);
     _Pipelines.emplace(PipelineName, std::move(Pipeline));
 
     RegisterCallback(PipelineName, EPipelineType::kCompute);
@@ -168,14 +209,15 @@ void FPipelineManager::RegisterCallback(const std::string& Name, EPipelineType T
 
             PipelineCreateInfoPack.Update();
 
-            auto it = _Pipelines.find(Name);
-            _Pipelines.erase(it);
-            _Pipelines.emplace(Name, std::move(FVulkanPipeline(PipelineCreateInfoPack)));
+            _Pipelines.erase(Name);
+            FVulkanPipeline Pipeline(PipelineCreateInfoPack);
+            CheckPipelineValid(Pipeline, "graphics", Name);
+            _Pipelines.emplace(Name, std::move(Pipeline));
         };
 
         DestroyPipeline = [this, Name]() -> void
         {
-            FVulkanPipeline Pipeline = std::move(_Pipelines.at(Name));
+            _Pipelines.erase(Name);
         };
     }
     else

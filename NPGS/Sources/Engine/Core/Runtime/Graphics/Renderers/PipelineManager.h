@@ -25,6 +25,8 @@ private:
     };
 
 public:
+    // The cached create info borrows pNext and its data, and reuses the shader
+    // asset's module handles. Keep both alive through the last rebuild callback.
     void CreateGraphicsPipeline(const std::string& PipelineName, const std::string& ShaderName,
                                 FGraphicsPipelineCreateInfoPack& GraphicsPipelineCreateInfoPack);
 

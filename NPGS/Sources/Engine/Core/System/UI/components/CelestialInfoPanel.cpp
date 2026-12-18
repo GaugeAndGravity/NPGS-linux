@@ -213,7 +213,7 @@ void CelestialInfoPanel::SetData(const CelestialData& data)
     // 2. 重建 Tab 按钮
     if (m_tabs_container)
     {
-        m_tabs_container->m_children.clear();
+        m_tabs_container->ClearChildren();
 
         for (int i = 0; i < m_current_data.size(); ++i)
         {
@@ -256,6 +256,14 @@ void CelestialInfoPanel::Update(float dt)
     float speed = 5.0f * dt;
     if (m_is_collapsed) m_anim_progress = std::min(1.0f, m_anim_progress + speed);
     else m_anim_progress = std::max(0.0f, m_anim_progress - speed);
+
+    // The collapsed slide moves the panel right by its own width, leaving the
+    // right margin covered on screen. Hide the finished panel so that strip
+    // neither draws nor intercepts input; the fold handle stays separate.
+    const bool panel_visible = m_anim_progress < 1.0f;
+    if (!panel_visible && m_main_panel->m_visible)
+        m_main_panel->ClearSubtreeInteraction();
+    m_main_panel->m_visible = panel_visible;
 
     m_collapsed_btn->m_alpha = AnimationUtils::Ease(m_anim_progress, EasingType::Linear);
     m_collapsed_btn->m_visible = m_collapsed_btn->m_alpha > 0.1f;
@@ -339,7 +347,7 @@ void CelestialInfoPanel::SelectTab(int index)
 void CelestialInfoPanel::RefreshContent()
 {
     if (!m_content_vbox) return;
-    m_content_vbox->m_children.clear();
+    m_content_vbox->ClearChildren();
 
     if (m_current_tab_index < 0 || m_current_tab_index >= m_current_data.size()) return;
 

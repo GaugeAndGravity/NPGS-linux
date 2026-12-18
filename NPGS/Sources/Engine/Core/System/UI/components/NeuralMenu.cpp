@@ -1,6 +1,7 @@
 // --- START OF FILE NeuralMenu.cpp ---
 
 #include "NeuralMenu.h" 
+#include "InputField.h"
 #include <cmath>
 
 _NPGS_BEGIN
@@ -190,18 +191,14 @@ void NeuralMenu::SwitchPage()
         page_toggle_btn->SetSourceText(" INFO ");
     }
 
-    // 更新可见性
-    // 注意：这里利用 VBox 布局特性，隐藏的元素不占空间（如果 Length::Stretch 处理得当）
-    // 或者我们在此处手动移除/添加子节点，但修改 Visible 更简单
-
-    // 在布局系统中，我们必须确保 VBox 会忽略不可见的子元素进行布局计算。
-    // 假设布局系统支持 m_visible = false 时不占位。
-
-    // 为了更稳妥，我们在这里手动控制 AddChild / RemoveChild 或者 
-    // 让两个容器都在 main_layout 中，但互斥显示。
-
-    m_page_info_container->m_visible = (m_current_page == Page::Info);
-    m_page_settings_container->m_visible = (m_current_page == Page::Settings);
+    // 两页都保留在树中；隐藏前提交该页正在编辑的输入并清理交互状态。
+    const bool show_info = (m_current_page == Page::Info);
+    if (show_info)
+        CommitAndClearInteractionIn(*m_page_settings_container);
+    else
+        CommitAndClearInteractionIn(*m_page_info_container);
+    m_page_info_container->m_visible = show_info;
+    m_page_settings_container->m_visible = !show_info;
 }
 
 void NeuralMenu::Update(float dt)
@@ -226,6 +223,7 @@ void NeuralMenu::ToggleExpand()
         // 默认重置回 Info 页
         m_current_page = Page::Info;
         page_toggle_btn->SetSourceText(" INFO ");
+        CommitAndClearInteractionIn(*m_page_settings_container);
         m_page_info_container->m_visible = true;
         m_page_settings_container->m_visible = false;
 
@@ -242,6 +240,7 @@ void NeuralMenu::ToggleExpand()
     else
     {
         // 收起
+        CommitAndClearInteractionIn(*main_layout);
         main_layout->m_block_input = false;
         collapsed_btn->m_block_input = true;
 
@@ -251,7 +250,12 @@ void NeuralMenu::ToggleExpand()
 
         collapsed_btn->To(&collapsed_btn->m_alpha, 1.0f, dur);
         main_layout->To(&main_layout->m_alpha, 0.0f, dur / 2, EasingType::EaseOutQuad,
-            [this]() { this->main_layout->m_visible = false;  this->base->m_visible = false; });
+            [this]()
+            {
+                CommitAndClearInteractionIn(*this->main_layout);
+                this->main_layout->m_visible = false;
+                this->base->m_visible = false;
+            });
     }
 }
 

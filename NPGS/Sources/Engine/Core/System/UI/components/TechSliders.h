@@ -82,6 +82,11 @@ public:
     void Update(float dt) override;
     ImVec2 Measure(ImVec2 available_size) override;
     void Arrange(const Rect& final_rect) override;
+    void ResetInteraction() override
+    {
+        m_is_dragging = false;
+        UIElement::ResetInteraction();
+    }
 
     void HandleMouseEvent(const ImVec2& mouse_pos, bool mouse_down, bool mouse_clicked, bool mouse_released, bool& handled) override;
     void Draw(ImDrawList* dl) override;
@@ -246,7 +251,7 @@ void BaseTechSlider<T>::HandleMouseEvent(const ImVec2& mouse_pos, bool mouse_dow
         if (mouse_released)
         {
             m_is_dragging = false;
-            ReleaseMouse();
+            if (UIContext::Get().m_captured_element == this) ReleaseMouse();
         }
 
         handled = true;
@@ -290,6 +295,7 @@ void BaseTechSlider<T>::HandleMouseEvent(const ImVec2& mouse_pos, bool mouse_dow
 
     if (mouse_clicked && mouse_in_slider)
     {
+        m_value_input->CommitAndClearFocus();
         m_is_dragging = true;
         CaptureMouse();
         // 立即更新一次位置
@@ -386,8 +392,8 @@ public:
 
     void SetValueFromParsedInput(double parsed_value) override
     {
-        T new_val = static_cast<T>(parsed_value);
-        *this->m_target_value = std::clamp(new_val, this->m_min, this->m_max);
+        if (!std::isfinite(parsed_value)) return;
+        *this->m_target_value = static_cast<T>(std::clamp(parsed_value, double(m_min), double(m_max)));
     }
 
     float GetNormalizedVisualPos() const override
@@ -462,12 +468,17 @@ public:
             return;
         }
 
+        double speed_mult = 0.1 + 2.4 * pow(m_throttle_val, 2.0);
+        ApplyThrottle(m_throttle_val * dt * speed_mult);
+    }
+
+protected:
+    virtual void ApplyThrottle(double step)
+    {
         double val_d = static_cast<double>(*this->m_target_value);
         double a_d = static_cast<double>(m_feature_a);
-        double speed_mult = 0.1 + 2.4 * pow(m_throttle_val, 2.0);
-
         double change_rate = sqrt(pow(val_d, 2.0) + pow(a_d, 2.0));
-        double delta = m_throttle_val * dt * speed_mult * change_rate;
+        double delta = step * change_rate;
 
         if constexpr (std::is_floating_point_v<T>)
         {

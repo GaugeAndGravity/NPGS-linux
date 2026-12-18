@@ -16,6 +16,8 @@ public:
 
     std::string* m_target_string = nullptr;
     OnChangeCallback on_change;
+    // Called synchronously during focus cleanup. Do not re-enter submission,
+    // change focus, or destroy this field or its owning subtree in the callback.
     OnChangeCallback on_commit;
 
     StyleColor m_text_color;
@@ -42,6 +44,8 @@ public:
 
     // --- [核心修改] 重写新的生命周期函数 ---
     void Update(float dt) override;
+    // Finish editing before a panel hides the field and stops updating it.
+    void CommitAndClearFocus();
     ImVec2 Measure(ImVec2 available_size) override;
     // Arrange 使用基类默认实现
     void Draw(ImDrawList* draw_list) override;
@@ -57,7 +61,14 @@ public:
     void SelectAll();
     void ResetSelection();
     int GetCharIndexAt(float local_x);
+
+private:
+    void SyncFocusState();
+    void CommitEdit();
 };
+
+// Finish editing and clear focus/mouse capture owned by subtree before hiding it.
+void CommitAndClearInteractionIn(UIElement& subtree);
 
 _UI_END
 _SYSTEM_END

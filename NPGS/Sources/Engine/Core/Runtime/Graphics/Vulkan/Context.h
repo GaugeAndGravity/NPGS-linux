@@ -3,6 +3,7 @@
 // #include <array>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -30,6 +31,17 @@ public:
     };
 
 public:
+    // Callbacks run synchronously in registration order. Swapchain creation
+    // callbacks run after installation. Creation/rebuild callback exceptions
+    // propagate without rolling back state or completing the remaining
+    // callbacks; they are not retryable WSI results, and the caller must not
+    // acquire or present afterward. ReleaseSurface and Shutdown catch and log
+    // cleanup callback exceptions and continue cleanup.
+    // Destroy callbacks must tolerate resources not yet created or already freed.
+    // Swapchain callbacks must not add or remove callbacks or re-enter the WSI
+    // lifecycle (including CreateDevice, RecreateDevice, SetSurfaceFormat,
+    // CreateSwapchain, RecreateSwapchain, ReleaseSurface, and Shutdown); they
+    // run while the core operation owns the callback lists and WSI state.
     void AddCreateDeviceCallback(const std::string& Name, const std::function<void()>& Callback);
     void AddDestroyDeviceCallback(const std::string& Name, const std::function<void()>& Callback);
     void AddCreateSwapchainCallback(const std::string& Name, const std::function<void()>& Callback);
@@ -38,6 +50,9 @@ public:
     void RemoveDestroyDeviceCallback(const std::string& Name);
     void RemoveCreateSwapchainCallback(const std::string& Name);
     void RemoveDestroySwapchainCallback(const std::string& Name);
+    // Tracks this callback for explicit removal by RemoveRegisteredCallbacks.
+    // It is not scope-bound. Keep referenced objects alive for any operation
+    // that could invoke it, or remove the registrations before that operation.
     void RegisterAutoRemovedCallbacks(ECallbackType Type, const std::string& Name, const std::function<void()>& Callback);
     void RemoveRegisteredCallbacks();
 
@@ -51,16 +66,50 @@ public:
     vk::Result CheckInstanceExtensions(const std::string& Layer);
     vk::Result CheckDeviceExtensions();
 
+    // Initial WSI setup: CreateInstance, SetSurface with a surface created from
+    // that instance, CreateDevice, then CreateSwapchain.
     vk::Result CreateInstance(vk::InstanceCreateFlags Flags = {});
     vk::Result CreateDevice(std::uint32_t PhysicalDeviceIndex = 0, vk::DeviceCreateFlags Flags = {});
     vk::Result RecreateDevice(std::uint32_t PhysicalDeviceIndex = 0, vk::DeviceCreateFlags Flags = {});
+    // Terminal, idempotent teardown; returns the first cleanup error.
     vk::Result Shutdown() noexcept;
     bool IsShutdown() const noexcept;
+    // Takes ownership of the surface. Keep the native window and display alive
+    // until ReleaseSurface or Shutdown completes; do not destroy the surface
+    // separately. Release the old surface before replacing it. Recreate the
+    // device if the selected queue cannot present to the new surface.
     void       SetSurface(vk::SurfaceKHR Surface);
+    // Releases the swapchain and surface and clears their cached state,
+    // keeping the device alive. Returns the first cleanup error.
     vk::Result ReleaseSurface() noexcept;
+    // Framebuffer pixels, not logical window coordinates.
     void       SetFramebufferSize(vk::Extent2D Extent);
+    // Selects a negotiated SDR/HDR format and rebuilds with the same rules as
+    // RecreateSwapchain. eUndefined tries the cached formats for that color space.
+    // Retry eNotReady/eErrorOutOfDateKHR once drawable with the original request.
+    // A non-success vk::Result leaves the last installed configuration unchanged;
+    // the previous chain is retired only if passed to vkCreateSwapchainKHR.
+    // A creation callback exception does not roll back installation; do not retry
+    // it as a WSI result or continue acquiring or presenting.
     vk::Result SetSurfaceFormat(const vk::SurfaceFormatKHR& SurfaceFormat);
+    // Cached choices after initial swapchain creation, not live surface queries.
+    // They stay fixed across resize and mode switches until WSI is released or
+    // the device is recreated/shut down. SDR is eUndefined unless a format
+    // satisfies both swapchain output and SDR scene requirements for the
+    // installed surface. An HDR color space is nullopt unless it has a cached
+    // format satisfying the swapchain, RGBA16F scene, and UI layer requirements
+    // (the SDR format when available, otherwise RGBA8 UNORM).
+    vk::SurfaceFormatKHR GetSdrSurfaceFormat() const;
+    std::optional<vk::SurfaceFormatKHR> GetHdrSurfaceFormat(vk::ColorSpaceKHR ColorSpace) const;
+    // Negotiates formats against current surface capabilities and installs the
+    // initial swapchain. Requires no installed configuration. Retry
+    // eNotReady/eErrorOutOfDateKHR once drawable; retries negotiate again and
+    // do not rely on partially installed cached choices.
     vk::Result CreateSwapchain(vk::Extent2D Extent, bool bLimitFps = true, vk::SwapchainCreateFlagsKHR Flags = {});
+    // Requires an installed configuration. Retry eNotReady/eErrorOutOfDateKHR
+    // once drawable, even if the failed rebuild retired the previous chain;
+    // retries rebuild the last installed configuration, not a failed
+    // SetSurfaceFormat request.
     vk::Result RecreateSwapchain();
 
     vk::Result ExecuteGraphicsCommands(vk::CommandBuffer CommandBuffer) const;
@@ -107,9 +156,11 @@ public:
     vk::Result TransferImageOwnershipToPresent(vk::CommandBuffer PresentCommandBuffer) const;
     vk::Result TransferImageOwnershipToPresent(const FVulkanCommandBuffer& PresentCommandBuffer) const;
 
+    // Requires an installed swapchain whose creation callbacks all completed.
     vk::Result SwapImage(vk::Semaphore Semaphore);
     vk::Result SwapImage(const FVulkanSemaphore& Semaphore);
     vk::Result PresentImage(const vk::PresentInfoKHR& PresentInfo);
+    // Presents an acquired image from the current swapchain; same prerequisites as SwapImage.
     vk::Result PresentImage(vk::Semaphore Semaphore);
     vk::Result PresentImage(const FVulkanSemaphore& Semaphore);
     vk::Result WaitIdle() const;
@@ -126,6 +177,11 @@ public:
 
     const vk::PhysicalDeviceProperties& GetPhysicalDeviceProperties() const;
     const vk::PhysicalDeviceMemoryProperties& GetPhysicalDeviceMemoryProperties() const;
+    // Last installed swapchain configuration, even if a failed rebuild retired
+    // that chain and GetSwapchain() is empty. A failed or retryable
+    // SetSurfaceFormat request does not change it until installation succeeds.
+    // A creation callback can still fail after installation. ReleaseSurface,
+    // RecreateDevice and Shutdown clear it.
     const vk::SwapchainCreateInfoKHR& GetSwapchainCreateInfo() const;
 
     std::uint32_t GetAvailablePhysicalDeviceCount() const;
@@ -145,6 +201,8 @@ public:
     std::uint32_t GetComputeQueueFamilyIndex() const;
     std::uint32_t GetCurrentImageIndex() const;
     
+    // Shared command buffer. The caller must serialize recording and submission
+    // through completion before another caller can reuse it.
     const FVulkanCommandBuffer& GetTransferCommandBuffer() const;
     const FVulkanCommandBuffer& GetPresentCommandBuffer() const;
     const FVulkanCommandPool& GetGraphicsCommandPool() const;

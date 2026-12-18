@@ -36,6 +36,11 @@ NPGS_INLINE const FVulkanImageView& FAttachment::GetImageView() const
     return *_ImageView;
 }
 
+NPGS_INLINE bool FAttachment::IsValid() const
+{
+    return _ImageMemory && _ImageView && _ImageMemory->IsValid() && _ImageView->IsValid();
+}
+
 NPGS_INLINE FStagingBuffer::operator FVulkanBuffer& ()
 {
     return _BufferMemory->GetResource();
@@ -71,10 +76,11 @@ NPGS_INLINE void FStagingBuffer::UnmapMemory()
     _MemoryUsage = 0;
 }
 
-NPGS_INLINE void FStagingBuffer::SubmitBufferData(vk::DeviceSize MapOffset, vk::DeviceSize SubmitOffset, vk::DeviceSize Size, const void* Data)
+NPGS_INLINE vk::Result FStagingBuffer::SubmitBufferData(vk::DeviceSize MapOffset, vk::DeviceSize SubmitOffset,
+                                                      vk::DeviceSize Size, const void* Data)
 {
     Expand(Size);
-    _BufferMemory->SubmitBufferData(MapOffset, SubmitOffset, Size, Data);
+    return _BufferMemory->SubmitBufferData(MapOffset, SubmitOffset, Size, Data);
 }
 
 NPGS_INLINE void FStagingBuffer::FetchBufferData(vk::DeviceSize MapOffset, vk::DeviceSize FetchOffset, vk::DeviceSize Size, void* Target) const
@@ -84,6 +90,7 @@ NPGS_INLINE void FStagingBuffer::FetchBufferData(vk::DeviceSize MapOffset, vk::D
 
 NPGS_INLINE void FStagingBuffer::Release()
 {
+    _AliasedImage.reset();
     _BufferMemory.reset();
 }
 

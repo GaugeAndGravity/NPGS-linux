@@ -440,6 +440,8 @@ FVulkanImage* FStagingBuffer::CreateAliasedImage(vk::Format OriganFormat, vk::Fo
                                         vk::SharingMode::eExclusive, 0, nullptr, vk::ImageLayout::ePreinitialized);
 
     _AliasedImage = std::make_unique<FVulkanImage>(_Device, *_PhysicalDeviceMemoryProperties, ImageCreateInfo);
+    if (!_AliasedImage->IsValid())
+        throw std::runtime_error("Failed to create texture staging alias: " + vk::to_string(_AliasedImage->GetStatus()));
 
     vk::ImageSubresource ImageSubresource(vk::ImageAspectFlagBits::eColor, 0, 0);
     vk::SubresourceLayout SubresourceLayout = _Device.getImageSubresourceLayout(**_AliasedImage, ImageSubresource);
@@ -449,7 +451,8 @@ FVulkanImage* FStagingBuffer::CreateAliasedImage(vk::Format OriganFormat, vk::Fo
         return nullptr;
     }
 
-    _AliasedImage->BindMemory(_BufferMemory->GetMemory(), 0);
+    if (const auto Result = _AliasedImage->BindMemory(_BufferMemory->GetMemory(), 0); Result != vk::Result::eSuccess)
+        throw std::runtime_error("Failed to bind texture staging alias: " + vk::to_string(Result));
     return _AliasedImage.get();
 }
 
@@ -464,15 +467,19 @@ void FStagingBuffer::Expand(vk::DeviceSize Size)
 
     vk::BufferCreateInfo BufferCreateInfo({}, Size, vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst);
 
+    std::unique_ptr<FVulkanBufferMemory> BufferMemory;
     if (_Allocator != nullptr)
     {
-        _BufferMemory = std::make_unique<FVulkanBufferMemory>(_Allocator, _AllocationCreateInfo, BufferCreateInfo);
+        BufferMemory = std::make_unique<FVulkanBufferMemory>(_Allocator, _AllocationCreateInfo, BufferCreateInfo);
     }
     else
     {
-        _BufferMemory = std::make_unique<FVulkanBufferMemory>(_Device, *_PhysicalDeviceProperties, *_PhysicalDeviceMemoryProperties,
-                                                              BufferCreateInfo, vk::MemoryPropertyFlagBits::eHostVisible);
+        BufferMemory = std::make_unique<FVulkanBufferMemory>(_Device, *_PhysicalDeviceProperties, *_PhysicalDeviceMemoryProperties,
+                                                            BufferCreateInfo, vk::MemoryPropertyFlagBits::eHostVisible);
     }
+    if (!BufferMemory->IsValid())
+        throw std::runtime_error("Failed to create staging buffer");
+    _BufferMemory = std::move(BufferMemory);
 }
 
 FStagingBuffer* FStagingBufferPool::AcquireBuffer(vk::DeviceSize Size, const VmaAllocationCreateInfo* AllocationCreateInfo)
@@ -523,6 +530,12 @@ void FStagingBufferPool::ReleaseBuffer(FStagingBuffer* Buffer)
         _FreeBuffers.push_back(std::move(*it));
         _BusyBuffers.erase(it);
     }
+}
+
+void FStagingBufferPool::DiscardBuffer(FStagingBuffer* Buffer)
+{
+    std::lock_guard<std::mutex> Lock(_Mutex);
+    std::erase_if(_BusyBuffers, [Buffer](const auto& BusyBuffer) { return BusyBuffer.get() == Buffer; });
 }
 
 FStagingBufferPool::FStagingBufferPool()

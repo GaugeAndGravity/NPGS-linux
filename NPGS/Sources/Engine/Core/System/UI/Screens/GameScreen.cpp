@@ -1,5 +1,7 @@
 #include "GameScreen.h"
 #include "../ScreenManager.h"
+#include "../components/CameraOpticsPanel.h"
+#include "../components/InputField.h"
 #include "../../../../../Program/Application.h" // For context types
 #include "Engine/Core/Runtime/AssetLoaders/AssetManager.h"
 #include "Engine/Core/Runtime/AssetLoaders/GetAssetFullPath.h"
@@ -33,6 +35,7 @@ void GameScreen::RegisterUIComponents()
     // 对于有复杂构造函数的，我们提供一个lambda来创建默认实例。
     // 真正的参数将在OnEnter中通过代码设置。
     factory.Register<UIRoot>("UIRoot");
+    factory.Register<VBox>("VBox");
 
     factory.Register("NeuralMenu", []()
     {
@@ -93,7 +96,8 @@ void GameScreen::OnEnter()
 {
     // --- 1. 从JSON加载UI骨架 ---
     UILoader loader;
-    m_ui_root = loader.LoadFromFile(Runtime::Asset::GetAssetPath("UI/game_screen.json"));
+    const auto ui_path = Runtime::Asset::GetAssetPath("UI/game_screen.json");
+    m_ui_root = loader.LoadFromFile(ui_path);
 
     if (!m_ui_root)
     {
@@ -126,9 +130,8 @@ void GameScreen::OnEnter()
         menu->AddLinear("R", &ctx.m_theme.color_accent.x, 0.0f, 1.0f);
         menu->AddLinear("G", &ctx.m_theme.color_accent.y, 0.0f, 1.0f);
         menu->AddLinear("B", &ctx.m_theme.color_accent.z, 0.0f, 1.0f);
-        menu->AddThrottle("Fov", &cfov);
-        menu->AddLinear("camsmth", &camsmth, 0.0f, 100.0f);
         menu->AddThrottle("q/m", &qfm,1.0f);
+
         menu->AddLinear("DEBUG", &BlackHoleArgs.DEBUG, 0,6);
         menu->AddLinear("Prepass", &BlackHoleArgs.Prepass, 0, 1);
 		menu->AddLinear("Whitehole", &BlackHoleArgs.Whitehole, 0, 1);
@@ -182,6 +185,22 @@ void GameScreen::OnEnter()
         menu->AddThrottle("JetBrightmut", &BlackHoleArgs.JetBrightmut);
         menu->AddThrottle("JetSaturation", &BlackHoleArgs.JetSaturation);
         menu->AddThrottle("JetShiftMax", &BlackHoleArgs.JetShiftMax);
+    }
+
+    // The outer right-hand VBox in game_screen.json is intentionally unnamed
+    // so the top-right stack and celestial panel retain their root-relative IDs.
+    constexpr char top_right_stack_id[] = "gameScreenRoot.topRightStack";
+    if (auto top_right_stack = m_ui_root->FindElementAs<VBox>(top_right_stack_id))
+    {
+        auto& optics = m_context.Application->GetCameraOpticsSettings();
+        auto camera_panel = std::make_shared<CameraOpticsPanel>(optics, cfov, camsmth);
+        camera_panel->SetName("cameraPanel");
+        top_right_stack->AddChild(camera_panel);
+    }
+    else
+    {
+        NpgsCoreError("Cannot attach CameraOpticsPanel: '{}' must contain a VBox with ID '{}'.",
+                      ui_path, top_right_stack_id);
     }
 
     // 连接 PulsarButtons
@@ -350,7 +369,8 @@ void GameScreen::OnEnter()
     find_and_register("gameScreenRoot.celestialInfoPanel", 0.5f, 0.6f);
     find_and_register("gameScreenRoot.topCinematicInfo", 0.0f, 1.5f);
     find_and_register("gameScreenRoot.bottomCinematicInfo", 0.0f, 1.5f);
-    find_and_register("gameScreenRoot.timeControlPanel", 0.8f, 0.5f);
+    find_and_register("gameScreenRoot.topRightStack.timeControlPanel", 0.8f, 0.5f);
+    find_and_register("gameScreenRoot.topRightStack.cameraPanel", 0.9f, 0.5f);
     find_and_register("gameScreenRoot.logPanel", 1.0f, 0.5f);
 
 
@@ -376,7 +396,11 @@ void GameScreen::RegisterIntroEffect(const std::shared_ptr<UIElement>& el, float
 void GameScreen::OnExit()
 {
     System::I18nManager::Get().UnregisterCallback(this);
-    m_ui_root.reset();
+    if (m_ui_root)
+    {
+        CommitAndClearInteractionIn(*m_ui_root);
+        m_ui_root.reset();
+    }
 }
 
 void GameScreen::Update(float dt)

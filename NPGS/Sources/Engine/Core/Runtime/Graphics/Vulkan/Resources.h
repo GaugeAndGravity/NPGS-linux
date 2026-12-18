@@ -22,6 +22,10 @@ public:
     FAttachment(VmaAllocator Allocator);
     virtual ~FAttachment() = default;
 
+    // Precondition for the descriptor builders and accessors below: IsValid().
+    // Construction failure is only logged; it can leave image memory and/or image
+    // view null or with an invalid handle, and these methods do not check before
+    // dereferencing.
     vk::DescriptorImageInfo CreateDescriptorImageInfo(const FVulkanSampler& Sampler) const;
     vk::DescriptorImageInfo CreateDescriptorImageInfo(const vk::Sampler& Sampler) const;
 
@@ -29,6 +33,8 @@ public:
     const Graphics::FVulkanImage& GetImage() const;
     Graphics::FVulkanImageView& GetImageView();
     const Graphics::FVulkanImageView& GetImageView() const;
+    // True when both backing image memory and image view exist and are valid.
+    bool IsValid() const;
 
 protected:
     std::unique_ptr<FVulkanImageMemory> _ImageMemory;
@@ -115,7 +121,7 @@ public:
 
     void* MapMemory(vk::DeviceSize Size);
     void  UnmapMemory();
-    void  SubmitBufferData(vk::DeviceSize MapOffset, vk::DeviceSize SubmitOffset, vk::DeviceSize Size, const void* Data);
+    vk::Result SubmitBufferData(vk::DeviceSize MapOffset, vk::DeviceSize SubmitOffset, vk::DeviceSize Size, const void* Data);
     void  FetchBufferData(vk::DeviceSize MapOffset, vk::DeviceSize FetchOffset, vk::DeviceSize Size, void* Target) const;
     void  Release();
     bool  IsUsingVma() const;
@@ -148,6 +154,7 @@ class FStagingBufferPool
 public:
     FStagingBuffer* AcquireBuffer(vk::DeviceSize Size, const VmaAllocationCreateInfo* AllocationCreateInfo = nullptr);
     void ReleaseBuffer(FStagingBuffer* Buffer);
+    void DiscardBuffer(FStagingBuffer* Buffer);
 
     static FStagingBufferPool* GetInstance();
 

@@ -122,16 +122,49 @@ int InputField::GetCharIndexAt(float local_x)
     return best_index;
 }
 
-void InputField::Update(float dt)
+void InputField::CommitEdit()
+{
+    ResetSelection();
+    if (on_commit && m_target_string) on_commit(*m_target_string);
+}
+
+void InputField::SyncFocusState()
 {
     // --- 焦点和提交逻辑 ---
-    bool current_focused = IsFocused();
-    if (m_last_frame_focused && !current_focused)
-    {
-        ResetSelection();
-        if (on_commit && m_target_string) on_commit(*m_target_string);
-    }
+    const bool current_focused = IsFocused();
+    const bool lost_focus = m_last_frame_focused && !current_focused;
     m_last_frame_focused = current_focused;
+    if (lost_focus)
+    {
+        CommitEdit();
+    }
+}
+
+void InputField::CommitAndClearFocus()
+{
+    if (!IsFocused()) return;
+
+    m_last_frame_focused = false;
+    CommitEdit();
+    UIContext::Get().ClearFocus();
+}
+
+void CommitAndClearInteractionIn(UIElement& subtree)
+{
+    UIContext& ctx = UIContext::Get();
+    UIElement* focused = ctx.m_focused_element;
+    if (subtree.SubtreeContains(focused))
+    {
+        // Keep focus during the callback; clearing happens before hiding.
+        if (auto* input = dynamic_cast<InputField*>(focused))
+            input->CommitAndClearFocus();
+    }
+    subtree.ClearSubtreeInteraction();
+}
+
+void InputField::Update(float dt)
+{
+    SyncFocusState();
 
     // --- 光标闪烁 ---
     if (IsFocused())
@@ -379,7 +412,7 @@ void InputField::HandleMouseEvent(const ImVec2& mouse_pos, bool mouse_down, bool
     UIElement::HandleMouseEvent(mouse_pos, mouse_down, mouse_clicked, mouse_released, handled);
 
     // 如果在该控件上发生点击
-    if (m_clicked && mouse_clicked)
+    if (m_clicked && mouse_clicked && UIContext::Get().m_captured_element == this)
     {
         RequestFocus();
         CaptureMouse();

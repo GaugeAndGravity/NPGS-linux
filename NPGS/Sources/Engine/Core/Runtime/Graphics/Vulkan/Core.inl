@@ -79,6 +79,11 @@ NPGS_INLINE void FVulkanCore::SetDeviceExtensions(const std::vector<const char*>
     _DeviceExtensions = Extensions;
 }
 
+NPGS_INLINE vk::SurfaceFormatKHR FVulkanCore::GetSdrSurfaceFormat() const
+{
+    return _SdrSurfaceFormat;
+}
+
 NPGS_INLINE void FVulkanCore::SetSurface(vk::SurfaceKHR Surface)
 {
     _Surface = Surface;

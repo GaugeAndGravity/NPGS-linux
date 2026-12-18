@@ -129,6 +129,16 @@ NPGS_INLINE vk::Result FVulkanContext::SetSurfaceFormat(const vk::SurfaceFormatK
     return _VulkanCore->SetSurfaceFormat(SurfaceFormat);
 }
 
+NPGS_INLINE vk::SurfaceFormatKHR FVulkanContext::GetSdrSurfaceFormat() const
+{
+    return _VulkanCore->GetSdrSurfaceFormat();
+}
+
+NPGS_INLINE std::optional<vk::SurfaceFormatKHR> FVulkanContext::GetHdrSurfaceFormat(vk::ColorSpaceKHR ColorSpace) const
+{
+    return _VulkanCore->GetHdrSurfaceFormat(ColorSpace);
+}
+
 NPGS_INLINE vk::Result FVulkanContext::CreateSwapchain(vk::Extent2D Extent, bool bLimitFps, vk::SwapchainCreateFlagsKHR Flags)
 {
     return _VulkanCore->CreateSwapchain(Extent, bLimitFps, Flags);

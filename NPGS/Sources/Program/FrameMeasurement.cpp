@@ -354,8 +354,8 @@ void FFrameMeasurement::Presented(vk::Extent2D Extent)
     }
 }
 
-void FFrameMeasurement::Write(const std::filesystem::path& Output, vk::PresentModeKHR PresentMode,
-                              bool Validation) const
+void FFrameMeasurement::Write(const std::filesystem::path& Output,
+                              const vk::SwapchainCreateInfoKHR& SwapchainInfo, bool Validation) const
 {
     if (!IsComplete())
         throw std::runtime_error("window closed before the frame measurement completed");
@@ -381,7 +381,10 @@ void FFrameMeasurement::Write(const std::filesystem::path& Output, vk::PresentMo
         {"disk", Disk}, {"render", WriteParameters(Args, RenderNumbers, RenderFlags)}};
     const FJson Result{{"scene", EffectiveScene}, {"build_type", NPGS_BUILD_TYPE}, {"validation", Validation},
         {"resolution_px", {LastPresentedExtent.width, LastPresentedExtent.height}},
-        {"present_mode", vk::to_string(PresentMode)}, {"warmup_frames", Options.WarmupFrames},
+        {"present_mode", vk::to_string(SwapchainInfo.presentMode)},
+        {"swapchain_format", vk::to_string(SwapchainInfo.imageFormat)},
+        {"swapchain_color_space", vk::to_string(SwapchainInfo.imageColorSpace)},
+        {"warmup_frames", Options.WarmupFrames},
         {"frames_per_sample", Options.FramesPerSample}, {"frame_time_ms", FrameTimes}};
     std::ofstream File(Output);
     if (!(File << Result.dump(2) << '\n') || !(File.flush()))

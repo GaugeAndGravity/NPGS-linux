@@ -45,7 +45,8 @@ public:
     void BeforeFrame(vk::Extent2D Extent);
     void Presented(vk::Extent2D Extent);
     bool IsComplete() const { return FrameTimes.size() == Options.Samples; }
-    void Write(const std::filesystem::path& Output, vk::PresentModeKHR PresentMode,
+    // SwapchainInfo is the swapchain configuration used for the sampled presents.
+    void Write(const std::filesystem::path& Output, const vk::SwapchainCreateInfoKHR& SwapchainInfo,
                bool Validation) const;
 
 private:

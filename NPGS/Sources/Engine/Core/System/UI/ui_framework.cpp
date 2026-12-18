@@ -1,6 +1,8 @@
 #include "ui_framework.h"
 #include "TechUtils.h"
 #include "components/GlobalTooltip.h"
+#include "Engine/Utils/Logger.h"
+#include <utility>
 //#define _DEBUG // 用于开启调试功能，如绘制边框
 
 _NPGS_BEGIN
@@ -104,8 +106,17 @@ ImVec4 UIContext::GetThemeColor(ThemeColorID id) const
 }
 void UIContext::SetFocus(UIElement* element) { m_focused_element = element; }
 void UIContext::ClearFocus() { m_focused_element = nullptr; }
-void UIContext::SetCapture(UIElement* element) { m_captured_element = element; }
+void UIContext::SetCapture(UIElement* element)
+{
+    if (m_captured_element && m_captured_element != element) CancelCapture();
+    m_captured_element = element;
+}
 void UIContext::ReleaseCapture() { m_captured_element = nullptr; }
+void UIContext::CancelCapture()
+{
+    if (auto* captured = std::exchange(m_captured_element, nullptr))
+        captured->ResetInteraction();
+}
 
 
 // =================================================================================
@@ -156,30 +167,42 @@ std::string& UIElement::GetID()
 
 void UIElement::InvalidateIDCache()
 {
-    if (!m_id_dirty) // 避免不必要的递归
+    if (m_root) m_root->MarkIDMapDirty();
+    SetSubtreeRoot(m_root);
+}
+
+void UIElement::SetSubtreeRoot(UIRoot* root)
+{
+    // A dirty ID implies all descendant IDs are dirty; only a root change
+    // needs to visit those descendants again.
+    if (m_root == root && m_id_dirty) return;
+
+    m_root = root;
+    m_id_dirty = true;
+    for (auto& child : m_children)
     {
-        m_id_dirty = true;
-        if (m_root)
-        {
-            m_root->MarkIDMapDirty();
-        }
-        // 递归标记所有子节点为脏，因为它们的ID路径也已改变
-        for (auto& child : m_children)
-        {
-            child->InvalidateIDCache();
-        }
+        child->SetSubtreeRoot(root);
     }
 }
 
 // --- Hierarchy Management ---
+UIElement::~UIElement()
+{
+    auto& ctx = UIContext::Get();
+    if (ctx.m_captured_element == this) ctx.ReleaseCapture();
+    if (ctx.m_focused_element == this) ctx.ClearFocus();
+
+    // UIRoot's ID map may already have been destroyed. Only detach the children.
+    // Solely owned children clear their own interaction as they are destroyed.
+    for (auto& child : m_children) DetachChild(*child, child.use_count() > 1);
+}
+
 void UIElement::AddChild(Ptr child)
 {
-    child->m_parent = this;
-    child->m_root = this->m_root;
-    m_children.push_back(child);
-
-    // 子元素的父节点变了，其ID路径需要重新计算
-    child->InvalidateIDCache();
+    auto& attached = *m_children.emplace_back(std::move(child));
+    attached.m_parent = this;
+    attached.SetSubtreeRoot(m_root);
+    if (m_root) m_root->MarkIDMapDirty();
 }
 
 void UIElement::RemoveChild(Ptr child)
@@ -188,11 +211,35 @@ void UIElement::RemoveChild(Ptr child)
     auto it = std::find(m_children.begin(), m_children.end(), child);
     if (it != m_children.end())
     {
-        (*it)->InvalidateIDCache();
-        (*it)->m_parent = nullptr;
-        (*it)->m_root = nullptr;
+        DetachChild(**it);
         m_children.erase(it);
+        if (m_root) m_root->MarkIDMapDirty();
     }
+}
+
+void UIElement::ClearChildren()
+{
+    if (m_root && !m_children.empty()) m_root->MarkIDMapDirty();
+    for (auto& child : m_children) DetachChild(*child);
+    m_children.clear();
+}
+
+void UIElement::DetachChild(UIElement& child, bool reset_interaction)
+{
+    child.m_parent = nullptr;
+    child.SetSubtreeRoot(nullptr);
+    if (reset_interaction) child.ClearSubtreeInteraction();
+}
+
+bool UIElement::SubtreeContains(const UIElement* element) const
+{
+    if (!element) return false;
+    if (element == this) return true;
+    for (const auto& child : m_children)
+    {
+        if (child->SubtreeContains(element)) return true;
+    }
+    return false;
 }
 
 void UIElement::ResetInteraction()
@@ -200,6 +247,14 @@ void UIElement::ResetInteraction()
     m_clicked = false;
     m_hovered = false;
     for (auto& child : m_children) child->ResetInteraction();
+}
+
+void UIElement::ClearSubtreeInteraction()
+{
+    auto& ctx = UIContext::Get();
+    if (SubtreeContains(ctx.m_focused_element)) ctx.ClearFocus();
+    if (SubtreeContains(ctx.m_captured_element)) ctx.ReleaseCapture();
+    ResetInteraction();
 }
 
 // --- Animation ---
@@ -385,9 +440,9 @@ void UIElement::HandleMouseEvent(const ImVec2& mouse_pos, bool mouse_down, bool 
         // 处理鼠标释放
         if (mouse_released)
         {
-            if (inside) OnClick(); // 只有在元素内部释放才算有效点击
             ctx.ReleaseCapture();
             m_clicked = false;
+            if (inside) OnClick();
         }
         return;
     }
@@ -1103,7 +1158,7 @@ void UIRoot::Update(float dt)
     {
         mouse_pos = ImVec2(-FLT_MAX, -FLT_MAX);
         mouse_down = mouse_clicked = mouse_released = false;
-        if (ctx.m_captured_element) ctx.ReleaseCapture();
+        ctx.CancelCapture();
     }
 
     bool is_handled = false;

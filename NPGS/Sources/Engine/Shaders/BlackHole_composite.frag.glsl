@@ -4,13 +4,16 @@
 
 layout(location = 0) out vec4 FragColor;
 
+#ifndef SCREENSHOT_CAPTURE
 // 绑定低分辨率预计算结果 (必须在外部设置为 Nearest)
 layout(set = 1, binding = 7) uniform sampler2D iPrepassDistortion; // Point Filter: XYZ=Dir*Shift, W=Flag，不要插值！不然会破坏标志位
 layout(set = 1, binding = 8) uniform sampler2D iPrepassVolumetric; // Point Filter: RGBA=Volumetric
+#endif
 
 #include "BlackHole_common.glsl"
 #include "Common/SceneRgbStorage.glsl"
 
+#ifndef SCREENSHOT_CAPTURE
 // 边缘检测阈值
 const float EDGE_NORMAL_THRESHOLD = 0.99; // 方向向量点积阈值
 const float EDGE_STATUS_TOLERANCE = 0.1;  // 状态位必须一致
@@ -61,12 +64,24 @@ void ManualBilinearSample(vec2 uv, out vec3 outDistortion, out vec4 outVolumetri
     
     outNearestStatus = sBest;
 }
+#endif
 
 void main()
 {
     vec2 Uv = gl_FragCoord.xy / iResolution.xy;
+    float CurrentStatus;
+    vec3  CurrentDir;
+    float CurrentShift;
     vec4 FinalColor = vec4(0.0);
-    
+
+#ifdef SCREENSHOT_CAPTURE
+    // Batch capture has no prepass: trace every pixel at full resolution.
+    TraceResult res = TraceRay(Uv, iResolution);
+    FinalColor    = res.AccumColor;
+    CurrentStatus = res.Status;
+    CurrentDir    = res.EscapeDir;
+    CurrentShift  = res.FreqShift;
+#else
     // -------------------------------------------------------------------------
     // 1. 边缘检测
     // -------------------------------------------------------------------------
@@ -104,10 +119,6 @@ void main()
     // -------------------------------------------------------------------------
     // 2. 分支渲染
     // -------------------------------------------------------------------------
-    float CurrentStatus;
-    vec3  CurrentDir;
-    float CurrentShift;
-
     if ((IsEdgeStatus || IsEdgeGeo) || iPrepass==0)
     {
         // 边缘路径重算
@@ -136,6 +147,7 @@ void main()
         CurrentShift = length(RawVec);
         CurrentDir   = RawVec / (CurrentShift + 1e-9);
     }
+#endif
 
     bool HasBackground = FinalColor.a < 0.99 &&
         ((CurrentStatus > 0.5 && CurrentStatus < 2.5) || CurrentStatus > 3.5);

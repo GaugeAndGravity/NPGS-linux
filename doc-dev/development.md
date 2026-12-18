@@ -55,8 +55,12 @@ ctest --preset linux-debug
 - `PreBloom.comp.spv`
 - `GaussBlur.comp.spv`
 - `ColorBlend.frag.spv`
+- `HdrPreview.frag.spv`（HDR 模式下生成 UI 背景模糊用的 SDR 预览）
+- `HdrPresent.frag.spv`（HDR 模式下合成场景和 UI，并输出 scRGB 或 HDR10）
 
 `PreBloom` 与 `GaussBlur` 是 `Bloom.comp.glsl` 的宏变体。共享 `.glsl` 作为 include 依赖；stage 构建范围由 CMake 的 stage 列表和过滤规则决定。
+
+批量 `.hdr` 截图使用 `BlackHole_composite.frag.glsl` 的全分辨率变体，直接进行光线追踪，只保留场景合成、历史累积和读回。
 
 单独构建着色器，或使用资源 preset：
 
@@ -68,6 +72,8 @@ ctest --preset linux-resources
 ```
 
 修改 Uniform 时，同步更新 [`DataStructures.h`](../NPGS/Sources/Program/DataStructures.h)、GLSL block 与相关静态断言；修改 descriptor 或宏变体时，核对优化后 SPIR-V 反射信息。
+
+检查截图变体时，对 `build/resources/share/npgs/Assets/Shaders/` 中的 `BlackHole_composite_capture.frag.spv` 和 `BlackHole_composite_capture_manual_luminance.frag.spv` 分别运行 `spirv-dis`，按同一 ID 配对 `DescriptorSet` 和 `Binding`。与对应的普通合成变体对照，描述符集合应只少预通道的 `(1, 7)` 和 `(1, 8)`，保留历史缓冲 `(1, 0)`。
 
 ## 资源布局
 
@@ -88,9 +94,27 @@ share/npgs/Assets/
 
 光谱 LUT、体积预通道、场景与历史合成，以及 Bloom 都保留有符号 RGB；中间 FP16 写回使用对称的有限值范围。盘和喷流的饱和度以等 CIE $Y$ 的灰色为中心缩放色度。
 
-SDR 输出在叠加 Bloom 后，沿等 $Y$ 的方向将带负分量的颜色向灰色压缩，直到最小分量为零；逐通道衰减等模型产生的非正 $Y$ 在 SDR 出口以黑色表示。非负颜色直接进入原有的亮度曲线、调色和 sRGB 编码。
+曝光乘在叠加 Bloom 后的场景线性值上。SDR 输出沿等 $Y$ 的方向将带负分量的颜色向灰色压缩，直到最小分量为零；逐通道衰减等模型产生的非正 $Y$ 在 SDR 出口以黑色表示。非负颜色直接进入原有的亮度曲线、调色和 sRGB 编码。
 
-批量截图从历史缓冲读取 Bloom 前的场景线性值。写入 Radiance RGBE 前，含负分量且 $Y>0$ 的像素使用相同的等 $Y$ 色域映射；含负分量且 $Y\le0$ 的像素写为黑色。非负像素直接编码，`1.0` 不构成分量上限。
+HDR 使用有符号 FP16 场景缓冲。scRGB 写入曝光后的场景线性 RGB，以 `203 nit` 为场景参考白（`1 scRGB = 80 nit`）。HDR10 写入未曝光的场景线性 RGB，在最终合成时才施加曝光，避免曝光把有符号 sRGB 分量提前推到 FP16 上限、影响随后的 BT.2020 转换。ImGui 先绘制到透明的 SDR 格式附件，再将预乘 UI 数值还原并解码到线性光，以 `203 nit` 为 UI 白和场景合成。scRGB 直接提交合成后的有符号线性值；HDR10 转到 BT.2020 后，逐通道限制到 PQ 的可编码范围 `0–10000 nit`，最后编码 ST 2084。HDR 的 UI 背景模糊从应用曝光后的半分辨率 SDR 预览开始。
+
+#### 曝光数值范围
+
+`ColorBlend.frag.glsl` 的 `BicubicTexture` 在每轴上把四个三次权重合为两组。对于传入 `Cubic` 的 $x\in[-0.5,0.5]$，两组权重分别为 $(5-3x-3x^2+2x^3)/6$ 和 $(1+3x+3x^2-2x^3)/6$，均为非负且和为 1。因此两轴对四个线性采样结果的混合不放大单通道的最大绝对值。
+
+`GetBloom` 的八级权重之和为 $9.8$，最大加回强度为 $0.08\times4$。场景和 Bloom 纹理均为 FP16，曝光前单通道的绝对值上界为 $65504(1+9.8\times0.08\times4)<2^{20}$。曝光上限 $2^{60}$ 使 SDR 曲线的 $1.5$ 次幂输入小于 $2^{80}$，幂运算结果小于 $2^{120}$，在 FP32 有限范围内。变更采样、重建权重、最大加回强度或 SDR 幂次时，需重新核对这个界。
+
+### Wayland 输出格式协商
+
+设备使用同时支持 graphics、compute 和 present 的队列族。按实际启用的 `VK_EXT_swapchain_colorspace` 和 surface 能力，依次尝试 scRGB（`R16G16B16A16_SFLOAT` + `EXTENDED_SRGB_LINEAR_EXT`）、HDR10（`A2B10G10R10_UNORM_PACK32` 或 `A2R10G10B10_UNORM_PACK32` + `HDR10_ST2084_EXT`）、SDR（`R8G8B8A8_UNORM` 或 `B8G8R8A8_UNORM` + `SRGB_NONLINEAR`）。未启用扩展时只协商 SDR。
+
+surface 枚举的格式对只是候选。SDR 交换链图像须能接收拷贝并混合绘制 UI；离屏场景须能作为拷贝和线性 blit 的来源。HDR 直接绘制到交换链，离屏 FP16 场景须支持线性采样，以生成 UI 背景预览。HDR 的 UI 附件须支持颜色混合和采样；优先共用可用的 SDR 格式，否则检查 `R8G8B8A8_UNORM`。这些模式特有的能力在交换链协商时筛选，未通过的格式不会成为输出选项。UI 背景模糊等共用资源仍在渲染初始化时检查；共用资源无法建立时直接报错，切换输出格式无法解决。
+
+同一轮协商可保留多个 HDR 创建候选；SDR 只保留第一个通过能力筛选的格式。首次创建交换链返回 `eErrorInitializationFailed` 或 `eErrorFormatNotSupported` 时尝试下一个候选；遇到 `eNotReady` 或 `eErrorOutOfDateKHR` 时，等待后重新协商。首次成功安装交换链时发布已安装及尚未试建的格式，不再列出启动时已被拒绝的候选。切换到 HDR10 时，如果一个打包格式被拒绝，继续尝试通过筛选的另一个 HDR10 打包格式；不会自动切换到另一色彩空间。HDR 的最终合成管线随已安装的交换链格式重建。
+
+### 批量截图
+
+批量截图使用历史缓冲进行多帧累积，直接从最后一帧的合成附件读回 Bloom 前的场景线性值。写入 Radiance RGBE 前，含负分量且 $Y>0$ 的像素使用相同的等 $Y$ 色域映射；含负分量且 $Y\le0$ 的像素写为黑色。非负像素直接编码，`1.0` 不构成分量上限。
 
 ### 天空频移 LUT
 
@@ -168,8 +192,9 @@ Kerr–Newman ISCO 求解在无量纲半径 $x=r/M$ 上搜索，沿用原批量�
 | `npgs-scroll` | 滚轮百分比设置、分数输入、正反向倍率、禁用调整与相机模式 |
 | `npgs-imgui-fonts` | 字体选择、动态字形、字号 / framebuffer scale、纹理协议与容量检查 |
 | `npgs-imgui-cjk` | 系统 CJK 字体覆盖；缺少相应字体时报告跳过 |
+| `npgs-ui-hide` | 无窗口验证相机面板收起、子树根归属，以及隐藏或解绑时的输入和捕获清理 |
 | `npgs-locale-*` | 启动语言的环境变量优先级、翻译回退与手动切换；无需安装对应 locale |
-| `npgs-resource-layout` | manifest、必需文件与资源布局 |
+| `npgs-resource-layout` | 资源布局与生成清单的一致性，独立检查 HDR 和截图着色器 |
 | `npgs-spirv` | Vulkan 1.4 SPIR-V 校验与主管线产物，需要 `spirv-val` |
 | `npgs-acceptance-selftest` | 测试辅助脚本的进程、超时与结果判定 |
 | `npgs-cli` | 帮助、参数组合和错误退出码 |
@@ -184,6 +209,10 @@ Kerr–Newman ISCO 求解在无量纲半径 $x=r/M$ 上搜索，沿用原批量�
 
 有限帧运行以成功 present 计数；缩放测试需要实际 framebuffer 变化、swapchain 重建及重建后的 present。测试尺寸由 compositor 最终决定。人工检查应覆盖画面、中文 UI、相机、键鼠、缩放、关闭和截图。
 
+检查 HDR 呈现路径时，在相机面板中切换可用的输出模式。若 scRGB 和 HDR10 都可用，分别验证 `scRGB → HDR10 → scRGB`，以及与 SDR 的往返切换；在各模式下调整窗口大小。对照日志中的 `Presentation color path` 确认实际色彩空间，观察缩放后是否继续呈现。另可用 `--measure` 核对测量运行的交换链格式和色彩空间；这些字段不验证像素输出或显示亮度。
+
+需要复查批量截图时，在 SDR 和可用的 HDR 路径下分别手动按一次 `Ctrl+Alt+S`，确认写出 `3840×2160` 的 `.hdr`，并在完成后恢复窗口呈现。该操作会进行多帧 4K 渲染，不纳入常规自动化测试。
+
 ## 静态场景性能测量
 
 在 Wayland 会话中，从仓库根目录运行：
@@ -195,7 +224,7 @@ Kerr–Newman ISCO 求解在无量纲半径 $x=r/M$ 上搜索，沿用原批量�
 
 目标分辨率默认是 `1280×960`。三个采样参数的默认值依次是 `60`、`1`、`250`。Debug 也支持同一入口；比较性能时使用相同构建类型，通常用 Release。
 
-`--output` 指定本次测量结果的保存路径。结果中的 `scene` 记录补齐默认值后的场景参数。其中 `disk.inner_radius_rs` 仍是输入值，渲染时的 ISCO 限幅不会写回。`resolution_px` 记录实际渲染尺寸，`present_mode` 记录实际呈现模式。`validation` 表示应用是否通过 `--validation` 显式请求 Khronos 验证层。
+`--output` 指定本次测量结果的保存路径。结果中的 `scene` 记录补齐默认值后的场景参数。其中 `disk.inner_radius_rs` 仍是输入值，渲染时的 ISCO 限幅不会写回。`resolution_px` 记录实际渲染尺寸，`present_mode` 记录实际呈现模式，`swapchain_format` 与 `swapchain_color_space` 记录实际交换链组合。比较帧时间时需区分 SDR、scRGB 和 HDR10 的呈现路径。`validation` 表示应用是否通过 `--validation` 显式请求 Khronos 验证层。
 
 ### 场景参数
 
@@ -207,7 +236,7 @@ Kerr–Newman ISCO 求解在无量纲半径 $x=r/M$ 上搜索，沿用原批量�
 
 - `frame_time_ms` 按采样顺序记录毫秒值。`--frames-per-sample` 为 1 时记录逐帧间隔，大于 1 时记录每组连续帧的平均间隔。通常两端都是应用侧 `present` 成功返回的时刻；预热为 `0` 时，首组从目标尺寸下首帧的事件处理和共享资源 fence 等待之后开始计时。帧间隔包含 CPU 工作和等待，不代表 GPU 独占耗时或画面实际显示时刻。
 - 测量跳过交互界面更新和 ImGui 绘制，仍执行共享渲染流程中的 UI 背景模糊。启动仍需正常的 UI 字体和资源。
-- Wayland 最终决定窗口大小。为了避免无限等待，初始化阶段对首个可绘制 framebuffer 设置约 15 秒的等待上限；进入渲染循环后另有约 15 秒等待 `--width`、`--height` 指定的实际渲染尺寸。只有目标尺寸下成功呈现的帧计入预热；如果预热已开始后中断，预热计数和目标尺寸等待期限重新开始。正式采样期间尺寸变化或交换链重建会使本次测量失败。
+- Wayland 最终决定窗口大小。初始化阶段对首个可绘制 framebuffer 的等待上限约为 15 秒；开始创建首条交换链后，可恢复的 WSI 错误另有约 15 秒的重试期限。进入渲染循环后，再单独等待约 15 秒以达到 `--width`、`--height` 指定的实际渲染尺寸。只有目标尺寸下成功呈现的帧计入预热；如果预热已开始后中断，预热计数和目标尺寸等待期限重新开始。正式采样期间尺寸变化或交换链重建会使本次测量失败。
 
 ### 仓库自带场景
 

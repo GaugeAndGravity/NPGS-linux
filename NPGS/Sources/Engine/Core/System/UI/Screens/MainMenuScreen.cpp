@@ -3,6 +3,7 @@
 #include "../../../../../Program/Application.h"
 #include "../UILoader.h"
 #include "../UIFactory.h"
+#include "../components/InputField.h"
 #include "../components/TechSliders.h"
 #include "Engine/Core/Runtime/AssetLoaders/GetAssetFullPath.h"
 
@@ -95,15 +96,29 @@ void MainMenuScreen::SwitchToPanel(PanelID id)
     // 确保指针有效
     if (!m_mainLevelPanel || !m_newGamePanel || !m_settingsPanel) return;
 
+    auto set_panel = [](const std::shared_ptr<UIElement>& panel, bool visible)
+    {
+        if (!visible) CommitAndClearInteractionIn(*panel);
+        panel->m_visible = visible;
+    };
+
     // 根据ID设置各个面板的可见性
-    m_mainLevelPanel->m_visible = (id == PanelID::Main);
-    m_newGamePanel->m_visible = (id == PanelID::NewGame);
-    m_settingsPanel->m_visible = (id == PanelID::Settings);
+    set_panel(m_mainLevelPanel, id == PanelID::Main);
+    set_panel(m_newGamePanel, id == PanelID::NewGame);
+    set_panel(m_settingsPanel, id == PanelID::Settings);
     // m_loadGamePanel->m_visible = (id == PanelID::LoadGame);
 }
 
-// OnExit, Update, Draw 保持不变
-void MainMenuScreen::OnExit() { m_ui_root.reset(); }
+void MainMenuScreen::OnExit()
+{
+    if (m_ui_root) CommitAndClearInteractionIn(*m_ui_root);
+    m_ui_root.reset();
+    m_mainLevelPanel.reset();
+    m_newGamePanel.reset();
+    m_settingsPanel.reset();
+    m_btnModeGod.reset();
+    m_btnModeEvo.reset();
+}
 void MainMenuScreen::Update(float dt) { if (m_ui_root) m_ui_root->Update(dt); }
 void MainMenuScreen::Draw() { if (m_ui_root) m_ui_root->Draw(); }
 

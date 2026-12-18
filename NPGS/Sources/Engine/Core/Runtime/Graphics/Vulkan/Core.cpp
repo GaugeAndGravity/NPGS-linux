@@ -123,6 +123,241 @@ namespace
             std::clamp(FramebufferSize.height, Capabilities.minImageExtent.height, Capabilities.maxImageExtent.height)
         };
     }
+
+    bool HasExtension(const std::vector<const char*>& Extensions, const char* Name)
+    {
+        return std::any_of(Extensions.begin(), Extensions.end(), [Name](const char* Extension)
+        {
+            return std::strcmp(Extension, Name) == 0;
+        });
+    }
+
+    bool SameSurfaceFormat(const vk::SurfaceFormatKHR& A, const vk::SurfaceFormatKHR& B)
+    {
+        return A.format == B.format && A.colorSpace == B.colorSpace;
+    }
+
+    bool ContainsSurfaceFormat(const std::vector<vk::SurfaceFormatKHR>& Formats, const vk::SurfaceFormatKHR& Format)
+    {
+        return std::any_of(Formats.begin(), Formats.end(), [&Format](const vk::SurfaceFormatKHR& Available)
+        {
+            return SameSurfaceFormat(Available, Format);
+        });
+    }
+
+    bool IsHdrSurfaceFormat(const vk::SurfaceFormatKHR& SurfaceFormat)
+    {
+        return SurfaceFormat.colorSpace == vk::ColorSpaceKHR::eExtendedSrgbLinearEXT ||
+               SurfaceFormat.colorSpace == vk::ColorSpaceKHR::eHdr10St2084EXT;
+    }
+
+    bool HasAllFeatures(vk::FormatFeatureFlags Features, vk::FormatFeatureFlags Required)
+    {
+        return !static_cast<bool>(Required & ~Features);
+    }
+
+    // Swapchain output-side format features: operations performed on the
+    // swapchain images themselves. SDR copies the final scene into the
+    // swapchain and renders UI directly onto it with blending; HDR writes the
+    // presentation pass directly as a color attachment without blending or
+    // transfers.
+    bool SupportsSwapchainOutputFormat(vk::FormatFeatureFlags Features, bool bHdr)
+    {
+        if (bHdr)
+        {
+            constexpr auto kHdrOutputFeatures = vk::FormatFeatureFlagBits::eColorAttachment;
+            return HasAllFeatures(Features, kHdrOutputFeatures);
+        }
+        constexpr auto kSdrOutputFeatures = vk::FormatFeatureFlagBits::eColorAttachment |
+                                            vk::FormatFeatureFlagBits::eColorAttachmentBlend |
+                                            vk::FormatFeatureFlagBits::eTransferDst;
+        return HasAllFeatures(Features, kSdrOutputFeatures);
+    }
+
+    // ImGui blends into the SDR swapchain or the HDR offscreen UI layer.
+    // HDR presentation reads its UI layer with texelFetch, without filtering.
+    bool SupportsUiLayerFormat(vk::FormatFeatureFlags Features)
+    {
+        constexpr auto kUiLayerFeatures =
+            vk::FormatFeatureFlagBits::eColorAttachment |
+            vk::FormatFeatureFlagBits::eColorAttachmentBlend |
+            vk::FormatFeatureFlagBits::eSampledImage;
+        return HasAllFeatures(Features, kUiLayerFeatures);
+    }
+
+    // The SDR swapchain format is also the offscreen SDR scene/UI format.
+    // These are the renderer's actual SDR scene capabilities; the scene image
+    // itself is never a transfer destination (only the swapchain is).
+    bool SupportsSdrSceneFormat(vk::FormatFeatureFlags Features)
+    {
+        constexpr auto kSdrSceneFeatures =
+            vk::FormatFeatureFlagBits::eSampledImageFilterLinear |
+            vk::FormatFeatureFlagBits::eTransferSrc |
+            vk::FormatFeatureFlagBits::eBlitSrc;
+        return SupportsUiLayerFormat(Features) && HasAllFeatures(Features, kSdrSceneFeatures);
+    }
+
+    // HDR scene rendering requires linear-sampled RGBA16F outputs. Keep the
+    // HDR path's actual requirements; the HDR swapchain format is checked
+    // separately by SupportsSwapchainOutputFormat.
+    bool SupportsHdrSceneFormat(vk::PhysicalDevice PhysicalDevice)
+    {
+        constexpr auto kHdrSceneFeatures =
+            vk::FormatFeatureFlagBits::eColorAttachment |
+            vk::FormatFeatureFlagBits::eSampledImage |
+            vk::FormatFeatureFlagBits::eSampledImageFilterLinear;
+        const auto SceneFeatures =
+            PhysicalDevice.getFormatProperties(vk::Format::eR16G16B16A16Sfloat).optimalTilingFeatures;
+        return HasAllFeatures(SceneFeatures, kHdrSceneFeatures);
+    }
+
+    bool SupportsRendererSwapchainFormat(vk::PhysicalDevice PhysicalDevice,
+                                         const vk::SurfaceFormatKHR& SurfaceFormat)
+    {
+        const bool bHdr = IsHdrSurfaceFormat(SurfaceFormat);
+        const auto Features = PhysicalDevice.getFormatProperties(SurfaceFormat.format).optimalTilingFeatures;
+        if (!SupportsSwapchainOutputFormat(Features, bHdr))
+        {
+            return false;
+        }
+        return bHdr ? SupportsHdrSceneFormat(PhysicalDevice)
+                     : SupportsSdrSceneFormat(Features);
+    }
+
+    // Surface-level image usage needed by the swapchain output path. The SDR
+    // path copies the final scene into the swapchain and never consumes it as a
+    // transfer source; HDR only writes the presentation pass to it.
+    vk::ImageUsageFlags RequiredSwapchainUsage(bool bHdr)
+    {
+        vk::ImageUsageFlags RequiredUsage = vk::ImageUsageFlagBits::eColorAttachment;
+        if (!bHdr)
+        {
+            RequiredUsage |= vk::ImageUsageFlagBits::eTransferDst;
+        }
+        return RequiredUsage;
+    }
+
+    bool SupportsSwapchainSurfaceUsage(const vk::SurfaceCapabilitiesKHR& Capabilities, bool bHdr)
+    {
+        const vk::ImageUsageFlags RequiredUsage = RequiredSwapchainUsage(bHdr);
+        return !static_cast<bool>(RequiredUsage & ~Capabilities.supportedUsageFlags);
+    }
+
+    struct FNegotiatedSurfaceFormats
+    {
+        vk::SurfaceFormatKHR              Sdr{ vk::Format::eUndefined, vk::ColorSpaceKHR::eSrgbNonlinear };
+        std::vector<vk::SurfaceFormatKHR> HdrCandidates;
+    };
+
+    FNegotiatedSurfaceFormats NegotiateSurfaceFormats(
+        vk::PhysicalDevice PhysicalDevice,
+        const std::vector<vk::SurfaceFormatKHR>& AvailableSurfaceFormats,
+        const vk::SurfaceCapabilitiesKHR& SurfaceCapabilities,
+        bool bSwapchainColorspaceEnabled)
+    {
+        FNegotiatedSurfaceFormats Negotiated;
+        if (SupportsSwapchainSurfaceUsage(SurfaceCapabilities, false))
+        {
+            static const vk::SurfaceFormatKHR kSdrCandidates[]
+            {
+                { vk::Format::eR8G8B8A8Unorm, vk::ColorSpaceKHR::eSrgbNonlinear },
+                { vk::Format::eB8G8R8A8Unorm, vk::ColorSpaceKHR::eSrgbNonlinear }
+            };
+            for (const auto& Candidate : kSdrCandidates)
+            {
+                if (ContainsSurfaceFormat(AvailableSurfaceFormats, Candidate) &&
+                    SupportsRendererSwapchainFormat(PhysicalDevice, Candidate))
+                {
+                    Negotiated.Sdr = Candidate;
+                    break;
+                }
+            }
+        }
+
+        if (bSwapchainColorspaceEnabled && SupportsSwapchainSurfaceUsage(SurfaceCapabilities, true))
+        {
+            // The HDR path renders ImGui into the SDR format when one is available
+            // (already verified by SupportsSdrSceneFormat), otherwise into an RGBA8
+            // UNORM fallback layer. Generic renderer checks such as RGBA8 UI blur
+            // features and resource allocation remain the application's startup checks.
+            const bool bHdrUiFormatSupported = Negotiated.Sdr.format != vk::Format::eUndefined ||
+                SupportsUiLayerFormat(PhysicalDevice.getFormatProperties(
+                    vk::Format::eR8G8B8A8Unorm).optimalTilingFeatures);
+            if (bHdrUiFormatSupported)
+            {
+                auto AddHdrCandidate = [&](vk::Format Format, vk::ColorSpaceKHR ColorSpace)
+                {
+                    const vk::SurfaceFormatKHR Candidate{ Format, ColorSpace };
+                    if (ContainsSurfaceFormat(AvailableSurfaceFormats, Candidate) &&
+                        SupportsRendererSwapchainFormat(PhysicalDevice, Candidate))
+                    {
+                        Negotiated.HdrCandidates.push_back(Candidate);
+                    }
+                };
+                AddHdrCandidate(vk::Format::eR16G16B16A16Sfloat, vk::ColorSpaceKHR::eExtendedSrgbLinearEXT);
+                AddHdrCandidate(vk::Format::eA2B10G10R10UnormPack32, vk::ColorSpaceKHR::eHdr10St2084EXT);
+                AddHdrCandidate(vk::Format::eA2R10G10B10UnormPack32, vk::ColorSpaceKHR::eHdr10St2084EXT);
+            }
+        }
+        return Negotiated;
+    }
+
+    vk::Result ResolveSwapchainImageUsage(const vk::SurfaceCapabilitiesKHR& Capabilities, bool bHdr,
+                                          vk::ImageUsageFlags& OutUsage)
+    {
+        const vk::ImageUsageFlags RequiredUsage = RequiredSwapchainUsage(bHdr);
+        if (static_cast<bool>(RequiredUsage & ~Capabilities.supportedUsageFlags))
+        {
+            if (!static_cast<bool>(Capabilities.supportedUsageFlags & vk::ImageUsageFlagBits::eColorAttachment))
+            {
+                NpgsCoreError("Swapchain surface does not support color attachment usage.");
+            }
+            else
+            {
+                NpgsCoreError("Swapchain surface does not support transfer destination usage required by the SDR path.");
+            }
+            return vk::Result::eErrorFeatureNotPresent;
+        }
+        OutUsage = RequiredUsage;
+        return vk::Result::eSuccess;
+    }
+
+    vk::CompositeAlphaFlagBitsKHR ChooseCompositeAlpha(vk::CompositeAlphaFlagsKHR Supported)
+    {
+        if (static_cast<bool>(Supported & vk::CompositeAlphaFlagBitsKHR::eInherit))
+        {
+            return vk::CompositeAlphaFlagBitsKHR::eInherit;
+        }
+        static const vk::CompositeAlphaFlagBitsKHR kCompositeAlphaFlags[]
+        {
+            vk::CompositeAlphaFlagBitsKHR::eOpaque,
+            vk::CompositeAlphaFlagBitsKHR::ePreMultiplied,
+            vk::CompositeAlphaFlagBitsKHR::ePostMultiplied
+        };
+        for (const auto Flag : kCompositeAlphaFlags)
+        {
+            if (static_cast<bool>(Supported & Flag))
+            {
+                return Flag;
+            }
+        }
+        return vk::CompositeAlphaFlagBitsKHR::eOpaque;
+    }
+
+    vk::PresentModeKHR ChoosePresentMode(const std::vector<vk::PresentModeKHR>& PresentModes, bool bLimitFps)
+    {
+        if (!bLimitFps)
+        {
+            for (const auto Mode : PresentModes)
+            {
+                if (Mode == vk::PresentModeKHR::eMailbox)
+                {
+                    return Mode;
+                }
+            }
+        }
+        return vk::PresentModeKHR::eFifo;
+    }
 }
 
 FVulkanCore::FVulkanCore()
@@ -176,7 +411,10 @@ vk::Result FVulkanCore::Shutdown() noexcept
     _InstanceLayers.clear();
     _InstanceExtensions.clear();
     _DeviceExtensions.clear();
+    _bSwapchainColorspaceEnabled = false;
     _AvailableSurfaceFormats.clear();
+    _SdrSurfaceFormat = vk::SurfaceFormatKHR{ vk::Format::eUndefined, vk::ColorSpaceKHR::eSrgbNonlinear };
+    _HdrSurfaceFormats.clear();
     _SwapchainImages.clear();
     _SwapchainExtent = vk::Extent2D();
     _FramebufferSize = vk::Extent2D();
@@ -235,7 +473,7 @@ vk::Result FVulkanCore::ReleaseSurface() noexcept
 
 vk::Result FVulkanCore::ReleaseSurfaceInternal(bool bWaitForDevice) noexcept
 {
-    if (!_Surface && !_Swapchain && _SwapchainImageViews.empty() && !_SwapchainCreateInfo.oldSwapchain)
+    if (!_Surface && !_Swapchain && _SwapchainImageViews.empty())
     {
         return vk::Result::eSuccess;
     }
@@ -263,10 +501,6 @@ vk::Result FVulkanCore::ReleaseSurfaceInternal(bool bWaitForDevice) noexcept
                 CleanupStep(Result, "swapchain image view", [&]() { _Device.destroyImageView(View); });
             }
         }
-        if (_SwapchainCreateInfo.oldSwapchain && _SwapchainCreateInfo.oldSwapchain != _Swapchain)
-        {
-            CleanupStep(Result, "old swapchain", [&]() { _Device.destroySwapchainKHR(_SwapchainCreateInfo.oldSwapchain); });
-        }
         if (_Swapchain)
         {
             CleanupStep(Result, "swapchain", [&]() { _Device.destroySwapchainKHR(_Swapchain); });
@@ -275,6 +509,8 @@ vk::Result FVulkanCore::ReleaseSurfaceInternal(bool bWaitForDevice) noexcept
     _SwapchainImageViews.clear();
     _SwapchainImages.clear();
     _AvailableSurfaceFormats.clear();
+    _SdrSurfaceFormat = vk::SurfaceFormatKHR{ vk::Format::eUndefined, vk::ColorSpaceKHR::eSrgbNonlinear };
+    _HdrSurfaceFormats.clear();
     _Swapchain = vk::SwapchainKHR();
     _SwapchainCreateInfo = vk::SwapchainCreateInfoKHR();
     _SwapchainExtent = vk::Extent2D();
@@ -436,6 +672,8 @@ vk::Result FVulkanCore::CreateInstance(vk::InstanceCreateFlags Flags)
     {
         InstanceCreateInfo.setPNext(&DebugCreateInfo);
     }
+    const bool bSwapchainColorspaceRequested =
+        HasExtension(_InstanceExtensions, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
 
     try
     {
@@ -446,6 +684,8 @@ vk::Result FVulkanCore::CreateInstance(vk::InstanceCreateFlags Flags)
         NpgsCoreError("Failed to create Vulkan instance: {}", e.what());
         return static_cast<vk::Result>(e.code().value());
     }
+    // Snapshot the enabled state with the successfully created instance.
+    _bSwapchainColorspaceEnabled = bSwapchainColorspaceRequested;
 
     if (bValidationRequested)
     {
@@ -475,7 +715,6 @@ vk::Result FVulkanCore::CreateDevice(std::uint32_t PhysicalDeviceIndex, vk::Devi
     {
         return Result;
     }
-
     float QueuePriority = 1.0f;
     std::vector<vk::DeviceQueueCreateInfo> DeviceQueueCreateInfos;
 
@@ -563,12 +802,14 @@ vk::Result FVulkanCore::RecreateDevice(std::uint32_t PhysicalDeviceIndex, vk::De
                 _Device.destroyImageView(ImageView);
             }
         }
-        _SwapchainImageViews.clear();
-
         _Device.destroySwapchainKHR(_Swapchain);
-        _Swapchain           = vk::SwapchainKHR();
-        _SwapchainCreateInfo = vk::SwapchainCreateInfoKHR();
     }
+    _SwapchainImageViews.clear();
+    _SwapchainImages.clear();
+    _Swapchain           = vk::SwapchainKHR();
+    _SwapchainCreateInfo = vk::SwapchainCreateInfoKHR();
+    _SwapchainExtent     = vk::Extent2D();
+    _CurrentImageIndex   = std::numeric_limits<std::uint32_t>::max();
 
     for (auto& Callback : _DestroyDeviceCallbacks)
     {
@@ -585,56 +826,69 @@ vk::Result FVulkanCore::RecreateDevice(std::uint32_t PhysicalDeviceIndex, vk::De
         _Device = vk::Device();
     }
     _AvailableSurfaceFormats.clear();
+    _SdrSurfaceFormat = vk::SurfaceFormatKHR{ vk::Format::eUndefined, vk::ColorSpaceKHR::eSrgbNonlinear };
+    _HdrSurfaceFormats.clear();
 
     return CreateDevice(PhysicalDeviceIndex, Flags);
 }
 
+std::optional<vk::SurfaceFormatKHR> FVulkanCore::GetHdrSurfaceFormat(vk::ColorSpaceKHR ColorSpace) const
+{
+    const auto Format = std::ranges::find(_HdrSurfaceFormats, ColorSpace, &vk::SurfaceFormatKHR::colorSpace);
+    if (Format != _HdrSurfaceFormats.end())
+        return *Format;
+    return std::nullopt;
+}
+
 vk::Result FVulkanCore::SetSurfaceFormat(const vk::SurfaceFormatKHR& SurfaceFormat)
 {
-    bool bFormatAvailable = false;
-    if (SurfaceFormat.format == vk::Format::eUndefined)
+    if (!_SwapchainCreateInfo.surface)
     {
-        for (const auto& AvailableSurfaceFormat : _AvailableSurfaceFormats)
-        {
-            if (AvailableSurfaceFormat.colorSpace == SurfaceFormat.colorSpace)
-            {
-                _SwapchainCreateInfo.setImageFormat(AvailableSurfaceFormat.format)
-                                    .setImageColorSpace(AvailableSurfaceFormat.colorSpace);
-                bFormatAvailable = true;
-                break;
-            }
-        }
-    }
-    else
-    {
-        for (const auto& AvailableSurfaceFormat : _AvailableSurfaceFormats)
-        {
-            if (AvailableSurfaceFormat.format     == SurfaceFormat.format &&
-                AvailableSurfaceFormat.colorSpace == SurfaceFormat.colorSpace)
-            {
-                _SwapchainCreateInfo.setImageFormat(AvailableSurfaceFormat.format)
-                                    .setImageColorSpace(AvailableSurfaceFormat.colorSpace);
-                bFormatAvailable = true;
-                break;
-            }
-        }
+        NpgsCoreError("SetSurfaceFormat requires an installed swapchain configuration.");
+        return vk::Result::eErrorInitializationFailed;
     }
 
-    if (!bFormatAvailable)
+    const auto MatchesRequest = [&SurfaceFormat](const vk::SurfaceFormatKHR& Candidate)
+    {
+        return Candidate.colorSpace == SurfaceFormat.colorSpace &&
+            (SurfaceFormat.format == vk::Format::eUndefined || Candidate.format == SurfaceFormat.format);
+    };
+    if (_SdrSurfaceFormat.format != vk::Format::eUndefined && MatchesRequest(_SdrSurfaceFormat))
+    {
+        return RecreateSwapchainInternal(_SdrSurfaceFormat);
+    }
+
+    auto Candidate = std::ranges::find_if(_HdrSurfaceFormats, MatchesRequest);
+    if (Candidate == _HdrSurfaceFormats.end())
     {
         return vk::Result::eErrorFormatNotSupported;
     }
 
-    if (_Swapchain)
+    for (;;)
     {
-        return RecreateSwapchain();
-    }
+        const auto Result = RecreateSwapchainInternal(*Candidate);
+        if (Result != vk::Result::eErrorFormatNotSupported && Result != vk::Result::eErrorInitializationFailed)
+            return Result;
 
-    return vk::Result::eSuccess;
+        // HDR10 can use either packed format. Do not switch color spaces in
+        // response to a rejected format, or retry unrelated WSI errors here.
+        const auto Next = std::find_if(Candidate + 1, _HdrSurfaceFormats.end(), MatchesRequest);
+        if (Next == _HdrSurfaceFormats.end())
+            return Result;
+        NpgsCoreWarn("Swapchain format {} / {} failed with {}; trying {} for the same color space.",
+                     vk::to_string(Candidate->format), vk::to_string(Candidate->colorSpace),
+                     vk::to_string(Result), vk::to_string(Next->format));
+        Candidate = Next;
+    }
 }
 
 vk::Result FVulkanCore::CreateSwapchain(vk::Extent2D Extent, bool bLimitFps, vk::SwapchainCreateFlagsKHR Flags)
 {
+    if (_SwapchainCreateInfo.surface)
+    {
+        NpgsCoreError("CreateSwapchain requires no installed swapchain configuration; use RecreateSwapchain.");
+        return vk::Result::eErrorInitializationFailed;
+    }
     SetFramebufferSize(Extent);
     // Swapchain 需要的信息：
     // 1.基本 Surface 能力（Swapchain 中图像的最小/最大数量、宽度和高度）
@@ -654,93 +908,21 @@ vk::Result FVulkanCore::CreateSwapchain(vk::Extent2D Extent, bool bLimitFps, vk:
     {
         return vk::Result::eNotReady;
     }
-    _SwapchainExtent = SwapchainExtent;
+
+    if (vk::Result Result = ObtainPhysicalDeviceSurfaceFormats(); Result != vk::Result::eSuccess)
+    {
+        return Result;
+    }
+    // A retry before installation can see a different surface configuration.
+    FNegotiatedSurfaceFormats Negotiated = NegotiateSurfaceFormats(
+        _PhysicalDevice, _AvailableSurfaceFormats, SurfaceCapabilities, _bSwapchainColorspaceEnabled);
 
     std::uint32_t MinImageCount = SurfaceCapabilities.minImageCount + 1;
     if (SurfaceCapabilities.maxImageCount != 0)
     {
         MinImageCount = std::min(MinImageCount, SurfaceCapabilities.maxImageCount);
     }
-    _SwapchainCreateInfo.setFlags(Flags)
-                        .setSurface(_Surface)
-                        .setMinImageCount(MinImageCount)
-                        .setImageExtent(SwapchainExtent)
-                        .setImageArrayLayers(1)
-                        .setImageSharingMode(vk::SharingMode::eExclusive)
-                        .setPreTransform(SurfaceCapabilities.currentTransform)
-                        .setClipped(vk::True);
 
-    // 设置图像格式
-    if (SurfaceCapabilities.supportedCompositeAlpha & vk::CompositeAlphaFlagBitsKHR::eInherit) // 优先使用继承模式
-    {
-        _SwapchainCreateInfo.setCompositeAlpha(vk::CompositeAlphaFlagBitsKHR::eInherit);
-    }
-    else
-    {
-        // 找不到继承模式，随便挑一个凑合用的
-        static const vk::CompositeAlphaFlagBitsKHR kCompositeAlphaFlags[]
-        {
-            vk::CompositeAlphaFlagBitsKHR::eOpaque,
-            vk::CompositeAlphaFlagBitsKHR::ePreMultiplied,
-            vk::CompositeAlphaFlagBitsKHR::ePostMultiplied
-        };
-
-        for (auto CompositeAlphaFlag : kCompositeAlphaFlags)
-        {
-            if (SurfaceCapabilities.supportedCompositeAlpha & CompositeAlphaFlag)
-            {
-                _SwapchainCreateInfo.setCompositeAlpha(CompositeAlphaFlag);
-                break;
-            }
-        }
-    }
-
-    // The current renderer copies its final image into the swapchain.
-    if (!(SurfaceCapabilities.supportedUsageFlags & vk::ImageUsageFlagBits::eColorAttachment))
-    {
-        return vk::Result::eErrorFeatureNotPresent;
-    }
-    _SwapchainCreateInfo.setImageUsage(vk::ImageUsageFlagBits::eColorAttachment);
-    if (SurfaceCapabilities.supportedUsageFlags & vk::ImageUsageFlagBits::eTransferSrc)
-    {
-        _SwapchainCreateInfo.setImageUsage(_SwapchainCreateInfo.imageUsage | vk::ImageUsageFlagBits::eTransferSrc);
-    }
-    if (SurfaceCapabilities.supportedUsageFlags & vk::ImageUsageFlagBits::eTransferDst)
-    {
-        _SwapchainCreateInfo.setImageUsage(_SwapchainCreateInfo.imageUsage | vk::ImageUsageFlagBits::eTransferDst);
-    }
-    else
-    {
-        NpgsCoreError("Failed to get supported usage flags.");
-        return vk::Result::eErrorFeatureNotPresent;
-    }
-
-    // 2.设置 Swapchain 像素格式和色彩空间
-    vk::Result Result;
-    if (_AvailableSurfaceFormats.empty())
-    {
-        if ((Result = ObtainPhysicalDeviceSurfaceFormats()) != vk::Result::eSuccess)
-        {
-            return Result;
-        }
-    }
-
-    if (_SwapchainCreateInfo.imageFormat == vk::Format::eUndefined)
-    {
-        if (SetSurfaceFormat({ vk::Format::eR8G8B8A8Unorm, vk::ColorSpaceKHR::eSrgbNonlinear }) != vk::Result::eSuccess &&
-            SetSurfaceFormat({ vk::Format::eB8G8R8A8Unorm, vk::ColorSpaceKHR::eSrgbNonlinear }) != vk::Result::eSuccess)
-        {
-            NpgsCoreError("The default renderer supports only SDR output: R8G8B8A8Unorm or "
-                          "B8G8R8A8Unorm with SrgbNonlinear color space. No supported pair is available; "
-                          "sRGB-attachment gamma conversion and HDR output are not implemented.");
-            return vk::Result::eErrorFormatNotSupported;
-        }
-    }
-    NpgsCoreInfo("Selected swapchain format {}, color space {}.",
-                 vk::to_string(_SwapchainCreateInfo.imageFormat),
-                 vk::to_string(_SwapchainCreateInfo.imageColorSpace));
-
-    // 3.设置 Swapchain 呈现模式
     std::vector<vk::PresentModeKHR> SurfacePresentModes;
     try
     {
@@ -751,36 +933,106 @@ vk::Result FVulkanCore::CreateSwapchain(vk::Extent2D Extent, bool bLimitFps, vk:
         NpgsCoreError("Failed to get surface present modes: {}", e.what());
         return static_cast<vk::Result>(e.code().value());
     }
-
     // FIFO is guaranteed; immediate (the zero/default enum value) is not.
-    _SwapchainCreateInfo.setPresentMode(vk::PresentModeKHR::eFifo);
-    if (!bLimitFps)
+    const vk::PresentModeKHR PresentMode = ChoosePresentMode(SurfacePresentModes, bLimitFps);
+
+    // Format choices are negotiated only for initial installation; rebuilds
+    // reuse the installed configuration.
+    auto FormatCandidates = std::move(Negotiated.HdrCandidates);
+    const bool bHasSdr = Negotiated.Sdr.format != vk::Format::eUndefined;
+    if (bHasSdr)
     {
-        for (const auto& SurfacePresentMode : SurfacePresentModes)
-        {
-            if (SurfacePresentMode == vk::PresentModeKHR::eMailbox)
-            {
-                _SwapchainCreateInfo.setPresentMode(vk::PresentModeKHR::eMailbox);
-                break;
-            }
-        }
+        FormatCandidates.push_back(Negotiated.Sdr);
+    }
+    if (FormatCandidates.empty())
+    {
+        NpgsCoreError("No supported SDR or HDR surface format is available. Supported pairs are "
+                      "HDR scRGB/HDR10 (with VK_EXT_swapchain_colorspace) and SDR RGBA8/BGRA8 UNORM "
+                      "with SrgbNonlinear.");
+        return vk::Result::eErrorFormatNotSupported;
     }
 
-    if ((Result = CreateSwapchainInternal()) != vk::Result::eSuccess)
+    for (std::size_t Index = 0; Index < FormatCandidates.size(); ++Index)
     {
+        const vk::SurfaceFormatKHR Format = FormatCandidates[Index];
+        const bool bHdr = IsHdrSurfaceFormat(Format);
+        vk::ImageUsageFlags ImageUsage;
+        if (vk::Result Result = ResolveSwapchainImageUsage(SurfaceCapabilities, bHdr, ImageUsage);
+            Result != vk::Result::eSuccess)
+        {
+            return Result;
+        }
+
+        vk::SwapchainCreateInfoKHR CreateInfo;
+        CreateInfo.setFlags(Flags)
+                  .setSurface(_Surface)
+                  .setMinImageCount(MinImageCount)
+                  .setImageFormat(Format.format)
+                  .setImageColorSpace(Format.colorSpace)
+                  .setImageExtent(SwapchainExtent)
+                  .setImageArrayLayers(1)
+                  .setImageUsage(ImageUsage)
+                  .setImageSharingMode(vk::SharingMode::eExclusive)
+                  .setPreTransform(SurfaceCapabilities.currentTransform)
+                  .setCompositeAlpha(ChooseCompositeAlpha(SurfaceCapabilities.supportedCompositeAlpha))
+                  .setPresentMode(PresentMode)
+                  .setClipped(vk::True);
+
+        vk::SwapchainKHR NewSwapchain;
+        std::vector<vk::Image> NewImages;
+        std::vector<vk::ImageView> NewImageViews;
+        const vk::Result Result = CreateSwapchainInternal(CreateInfo, NewSwapchain, NewImages, NewImageViews);
+        if (Result == vk::Result::eSuccess)
+        {
+            _Swapchain = NewSwapchain;
+            _SwapchainImages = std::move(NewImages);
+            _SwapchainImageViews = std::move(NewImageViews);
+            _SwapchainExtent = SwapchainExtent;
+            _SwapchainCreateInfo = CreateInfo;
+            _SwapchainCreateInfo.setOldSwapchain({});
+            _CurrentImageIndex = std::numeric_limits<std::uint32_t>::max();
+            // Publish the installed and untried formats, excluding candidates
+            // already rejected during startup, before create callbacks run.
+            _SdrSurfaceFormat = Negotiated.Sdr;
+            FormatCandidates.erase(FormatCandidates.begin(), FormatCandidates.begin() + Index);
+            if (bHasSdr)
+                FormatCandidates.pop_back();
+            _HdrSurfaceFormats = std::move(FormatCandidates);
+            NpgsCoreInfo("Selected swapchain format {}, color space {}.",
+                         vk::to_string(Format.format), vk::to_string(Format.colorSpace));
+            for (auto& Callback : _CreateSwapchainCallbacks)
+            {
+                Callback.second();
+            }
+            NpgsCoreInfo("Swapchain created successfully.");
+            return vk::Result::eSuccess;
+        }
+
+        // Initial swapchain creation can fail even for a capability-filtered pair.
+        if ((Result == vk::Result::eErrorFormatNotSupported || Result == vk::Result::eErrorInitializationFailed) &&
+            Index + 1 < FormatCandidates.size())
+        {
+            NpgsCoreWarn("Swapchain creation failed for format {} / {} with {}; trying next candidate.",
+                          vk::to_string(Format.format), vk::to_string(Format.colorSpace), vk::to_string(Result));
+            continue;
+        }
         return Result;
     }
 
-    for (auto& Callback : _CreateSwapchainCallbacks)
-    {
-        Callback.second();
-    }
-
-    NpgsCoreInfo("Swapchain created successfully.");
-    return vk::Result::eSuccess;
+    return vk::Result::eErrorFormatNotSupported;
 }
 
 vk::Result FVulkanCore::RecreateSwapchain()
+{
+    if (!_SwapchainCreateInfo.surface)
+    {
+        NpgsCoreError("RecreateSwapchain requires an installed swapchain configuration.");
+        return vk::Result::eErrorInitializationFailed;
+    }
+    return RecreateSwapchainInternal(std::nullopt);
+}
+
+vk::Result FVulkanCore::RecreateSwapchainInternal(const std::optional<vk::SurfaceFormatKHR>& OverrideSurfaceFormat)
 {
     vk::SurfaceCapabilitiesKHR SurfaceCapabilities;
     try
@@ -798,15 +1050,50 @@ vk::Result FVulkanCore::RecreateSwapchain()
     {
         return vk::Result::eNotReady;
     }
-    _SwapchainExtent = Extent;
-    _SwapchainCreateInfo.setImageExtent(Extent)
-                        .setPreTransform(SurfaceCapabilities.currentTransform);
+
+    vk::SurfaceFormatKHR TargetFormat{
+        _SwapchainCreateInfo.imageFormat,
+        _SwapchainCreateInfo.imageColorSpace
+    };
+    if (OverrideSurfaceFormat)
+    {
+        TargetFormat = *OverrideSurfaceFormat;
+    }
+
+    const bool bHdr = IsHdrSurfaceFormat(TargetFormat);
+    if (!ContainsSurfaceFormat(_AvailableSurfaceFormats, TargetFormat) ||
+        !SupportsRendererSwapchainFormat(_PhysicalDevice, TargetFormat))
+    {
+        NpgsCoreError("Cannot recreate swapchain with unsupported format {} / {}.",
+                      vk::to_string(TargetFormat.format), vk::to_string(TargetFormat.colorSpace));
+        return vk::Result::eErrorFormatNotSupported;
+    }
+
+    vk::ImageUsageFlags ImageUsage;
+    if (vk::Result Result = ResolveSwapchainImageUsage(SurfaceCapabilities, bHdr, ImageUsage);
+        Result != vk::Result::eSuccess)
+    {
+        return Result;
+    }
+
     std::uint32_t ImageCount = SurfaceCapabilities.minImageCount + 1;
     if (SurfaceCapabilities.maxImageCount != 0)
     {
         ImageCount = std::min(ImageCount, SurfaceCapabilities.maxImageCount);
     }
-    _SwapchainCreateInfo.setMinImageCount(ImageCount);
+
+    vk::SwapchainCreateInfoKHR CreateInfo = _SwapchainCreateInfo;
+    CreateInfo.setSurface(_Surface)
+              .setMinImageCount(ImageCount)
+              .setImageFormat(TargetFormat.format)
+              .setImageColorSpace(TargetFormat.colorSpace)
+              .setImageExtent(Extent)
+              .setImageArrayLayers(1)
+              .setImageUsage(ImageUsage)
+              .setImageSharingMode(vk::SharingMode::eExclusive)
+              .setPreTransform(SurfaceCapabilities.currentTransform)
+              .setCompositeAlpha(ChooseCompositeAlpha(SurfaceCapabilities.supportedCompositeAlpha))
+              .setClipped(vk::True);
 
     try
     {
@@ -831,11 +1118,17 @@ vk::Result FVulkanCore::RecreateSwapchain()
         }
     }
 
-    for (auto& Callback : _DestroySwapchainCallbacks)
+    const vk::SwapchainKHR OldSwapchain = _Swapchain;
+    if (OldSwapchain)
     {
-        Callback.second();
+        // Rebuild callbacks are not caught: exceptions propagate to the caller,
+        // unlike cleanup callbacks run by ReleaseSurface/Shutdown.
+        for (auto& Callback : _DestroySwapchainCallbacks)
+        {
+            Callback.second();
+        }
     }
-    for (auto& ImageView : _SwapchainImageViews)
+    for (const auto ImageView : _SwapchainImageViews)
     {
         if (ImageView)
         {
@@ -844,20 +1137,36 @@ vk::Result FVulkanCore::RecreateSwapchain()
     }
     _SwapchainImageViews.clear();
 
-    const vk::SwapchainKHR OldSwapchain = _Swapchain;
-    _SwapchainCreateInfo.setOldSwapchain(OldSwapchain);
-    if (vk::Result Result = CreateSwapchainInternal(); Result != vk::Result::eSuccess)
-    {
-        return Result;
-    }
-    // Both graphics and presentation were drained before retiring the old WSI
-    // objects. Never defer their destruction until a potentially blocked acquire.
+    CreateInfo.setOldSwapchain(OldSwapchain);
+    vk::SwapchainKHR NewSwapchain;
+    std::vector<vk::Image> NewImages;
+    std::vector<vk::ImageView> NewImageViews;
+    const vk::Result Result = CreateSwapchainInternal(CreateInfo, NewSwapchain, NewImages, NewImageViews);
+    // Once passed to vkCreateSwapchainKHR, the drained old swapchain is
+    // retired even on failure and must never be acquired again.
     if (OldSwapchain)
     {
         _Device.destroySwapchainKHR(OldSwapchain);
     }
-    _SwapchainCreateInfo.setOldSwapchain({});
+    if (Result != vk::Result::eSuccess)
+    {
+        // Keep _SwapchainCreateInfo and the published format options so a retry
+        // can rebuild the last installed configuration.
+        _Swapchain = vk::SwapchainKHR();
+        _SwapchainImages.clear();
+        _CurrentImageIndex = std::numeric_limits<std::uint32_t>::max();
+        return Result;
+    }
+    _Swapchain = NewSwapchain;
+    _SwapchainImages = std::move(NewImages);
+    _SwapchainImageViews = std::move(NewImageViews);
+    _SwapchainExtent = Extent;
+    CreateInfo.setOldSwapchain({});
+    _SwapchainCreateInfo = CreateInfo;
+    _CurrentImageIndex = std::numeric_limits<std::uint32_t>::max();
 
+    // Create callbacks run after installation; their exceptions propagate and
+    // are not failed WSI results.
     for (auto& Callback : _CreateSwapchainCallbacks)
     {
         Callback.second();
@@ -1192,18 +1501,25 @@ vk::Result FVulkanCore::ObtainPhysicalDeviceSurfaceFormats()
     return vk::Result::eSuccess;
 }
 
-vk::Result FVulkanCore::CreateSwapchainInternal()
+vk::Result FVulkanCore::CreateSwapchainInternal(const vk::SwapchainCreateInfoKHR& CreateInfo,
+                                                vk::SwapchainKHR& OutSwapchain,
+                                                std::vector<vk::Image>& OutImages,
+                                                std::vector<vk::ImageView>& OutImageViews)
 {
+    OutSwapchain = vk::SwapchainKHR();
+    OutImages.clear();
+    OutImageViews.clear();
+
     vk::SwapchainKHR NewSwapchain;
     std::vector<vk::Image> NewImages;
     std::vector<vk::ImageView> NewImageViews;
     try
     {
-        NewSwapchain = _Device.createSwapchainKHR(_SwapchainCreateInfo);
+        NewSwapchain = _Device.createSwapchainKHR(CreateInfo);
         NewImages = _Device.getSwapchainImagesKHR(NewSwapchain);
         vk::ImageViewCreateInfo ImageViewCreateInfo = vk::ImageViewCreateInfo()
             .setViewType(vk::ImageViewType::e2D)
-            .setFormat(_SwapchainCreateInfo.imageFormat)
+            .setFormat(CreateInfo.imageFormat)
             .setSubresourceRange({ vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1 });
         for (const auto& Image : NewImages)
         {
@@ -1224,9 +1540,9 @@ vk::Result FVulkanCore::CreateSwapchainInternal()
         NpgsCoreError("Failed to create swapchain/images/image views: {}", e.what());
         return static_cast<vk::Result>(e.code().value());
     }
-    _Swapchain = NewSwapchain;
-    _SwapchainImages = std::move(NewImages);
-    _SwapchainImageViews = std::move(NewImageViews);
+    OutSwapchain = NewSwapchain;
+    OutImages = std::move(NewImages);
+    OutImageViews = std::move(NewImageViews);
     return vk::Result::eSuccess;
 }
 
