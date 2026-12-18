@@ -758,6 +758,7 @@ void FStellarGenerator::InitializeMistData()
             }
         }
 
+        std::sort(Masses.begin(), Masses.end());
         _kMassFilesCache.emplace(PrefixDirectory, Masses);
         Masses.clear();
     }
