@@ -1550,7 +1550,7 @@ std::uint64_t FApplication::ExecuteRender(std::uint64_t maxFrames, bool smokeRes
         AssetManager->AddAsset<Art::FShader>("HdrPresent", HdrPresentShaderFiles, HdrPresentResourceInfo);
     }
     constexpr auto SkyboxFormat = vk::Format::eR8G8B8A8Srgb;
-    constexpr auto SkyboxPng16Transfer = Art::FTextureCube::EPng16Transfer::kPq;
+    constexpr auto SkyboxPng16Transfer = Art::FTextureCube::EPng16Transfer::kBt2020Pq;
     constexpr auto ColorLutFormat = vk::Format::eR16G16B16A16Sfloat;
     RequireOptimalFormatFeatures(ColorLutFormat, physicalDevice.getFormatProperties(ColorLutFormat),
                                  LutFeatures | LinearFilterFeature, "Sky frequency, H-alpha and blackbody color LUTs");

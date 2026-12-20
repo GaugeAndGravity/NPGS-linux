@@ -132,9 +132,9 @@ public:
     enum class EPng16Transfer
     {
         kDefault,
-        // kPq: RGB16/RGBA16 PNG faces store PQ-encoded RGB; RGBA16 alpha is H-alpha CIE Y absolute luminance
-        // on the same PQ scale as RGB, and RGB16 alpha becomes 0. SDR faces expose alpha as 0.
-        kPq
+        // RGB16/RGBA16 faces store BT.2020 RGB with PQ; RGBA16 alpha stores H-alpha CIE Y on the
+        // same PQ scale. RGB16 and SDR faces expose zero H-alpha luminance.
+        kBt2020Pq
     };
 
     FTextureCube(const std::string& Filename, vk::Format InitialFormat, vk::Format FinalFormat,
@@ -171,7 +171,7 @@ private:
 
     void CreateCubemap(const std::array<std::string, 6>& Filenames, vk::Format InitialFormat, vk::Format FinalFormat,
                        vk::ImageCreateFlags Flags, bool bGenerateMipmaps, bool bFlipVertically, EPng16Transfer Png16Transfer);
-    static FImageData LoadPqPng(const std::string& Filename, bool bFlipVertically, bool bHasAlpha);
+    static FImageData LoadBt2020PqPng(const std::string& Filename, bool bFlipVertically, bool bHasAlpha);
 
     void CreateCubemap(const std::byte* Sources, vk::Extent2D Extent, vk::Format InitialFormat,
                        vk::Format FinalFormat, vk::ImageCreateFlags Flags, bool bGenerateMipmaps);

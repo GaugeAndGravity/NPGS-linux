@@ -14,9 +14,9 @@ from blackbody_spectrum import (
 
 
 WIDTH = HEIGHT = 128
-# Keep these coordinates in sync with ShiftSkyColor in BlackHole_common.glsl.
-U_MIN, U_MAX = 0.12, 0.46
-V_MIN, V_MAX = 0.10, 0.38
+# Enclose the BT.2020 primaries in CIE 1960 uv. Keep in sync with ShiftSkyColor.
+U_MIN, U_MAX = 0.05, 0.56
+V_MIN, V_MAX = 0.08, 0.40
 INNER_SLICES, OUTER_SLICES = 24, 8  # Per side of the zero-shift slice.
 INNER_LOG_SHIFT = math.log2(1.5)
 MAX_LOG_SHIFT = 14.0
@@ -132,8 +132,8 @@ def bake(output):
             blackbody_weight = 1.0 - t * t * (3.0 - 2.0 * t)
             rgb = uv_to_rgb(u, v)
             xyz = uv_to_xyz(u, v)
-            # Offline limitation: unreachable rectangle nodes may solve to negative
-            # proxy-line weights; clip only those spectral weights to zero.
+            # Keep the proxy spectrum nonnegative outside its triangle, including
+            # wider-gamut inputs and padding nodes.
             weights = tuple(max(0.0, sum(row[i] * xyz[i] for i in range(3)))
                             for row in unshifted_inverse)
             line_y = spectral_xyz(weights, unshifted_columns)[1]

@@ -305,7 +305,7 @@ vec3 ShiftSkyColor(vec3 LinearRgb, float Shift)
 
     vec2 uv = vec2(4.0, 6.0) * XYZ.xy / dot(XYZ, vec3(1.0, 15.0, 3.0));
     // CIE 1960 uv and signed log2(g), matching Tools/SkyFrequencyLut/generate.py.
-    vec2 UVIndex = clamp((uv - vec2(0.12, 0.10)) / vec2(0.34, 0.28), 0.0, 1.0);
+    vec2 UVIndex = clamp((uv - vec2(0.05, 0.08)) / vec2(0.51, 0.32), 0.0, 1.0);
     // Concentrate the inner slices on the default g range [1/1.5, 1.5].
     const float InnerLogShift = log2(1.5);
     const float OuterRatio = 14.0 / InnerLogShift;

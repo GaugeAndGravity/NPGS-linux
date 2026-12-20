@@ -13,6 +13,7 @@
 
 #include <gli/gli.hpp>
 #include <glm/gtc/packing.hpp>
+#include <glm/mat3x3.hpp>
 #include <stb_image.h>
 
 #include "Engine/Core/Runtime/AssetLoaders/GetAssetFullPath.h"
@@ -59,9 +60,15 @@ namespace
         return EPng16Kind::kNone;
     }
 
-    const auto& PqToLinearHalf()
+    // Inverse of kLinearSrgbToBt2020 in Common/ColorTransfer.glsl (D65).
+    const glm::mat3 kLinearBt2020ToSrgb(
+         1.660491002108434f, -0.124550474521591f, -0.018150763354905f,
+        -0.587641138788548f,  1.132899897125960f, -0.100578898008008f,
+        -0.072849863319886f, -0.008349422604369f,  1.118729661362913f);
+
+    const auto& PqToLinear()
     {
-        // SMPTE ST 2084 EOTF applied to each RGB channel in scene-linear units.
+        // SMPTE ST 2084 EOTF in scene-linear units, before conversion to FP16.
         static const auto Table = []
         {
             constexpr double M1 = 2610.0 / 16384.0;
@@ -69,12 +76,12 @@ namespace
             constexpr double C1 = 3424.0 / 4096.0;
             constexpr double C2 = 2413.0 / 128.0;
             constexpr double C3 = 2392.0 / 128.0;
-            std::array<std::uint16_t, 65536> Values{};
+            std::array<float, 65536> Values{};
             for (std::size_t Code = 0; Code < Values.size(); ++Code)
             {
                 const double Signal = std::pow(static_cast<double>(Code) / (Values.size() - 1), 1.0 / M2);
                 const double Linear = 10000.0 * std::pow(std::max(Signal - C1, 0.0) / (C2 - C3 * Signal), 1.0 / M1);
-                Values[Code] = glm::packHalf1x16(static_cast<float>(Linear));
+                Values[Code] = static_cast<float>(Linear);
             }
             return Values;
         }();
@@ -1044,7 +1051,7 @@ void FTextureCube::CreateCubemap(const std::string& Filename, vk::Format Initial
     _ImageExtent = vk::Extent2D(Extent.x, Extent.y);
 }
 
-FTextureBase::FImageData FTextureCube::LoadPqPng(const std::string& Filename, bool bFlipVertically, bool bHasAlpha)
+FTextureBase::FImageData FTextureCube::LoadBt2020PqPng(const std::string& Filename, bool bFlipVertically, bool bHasAlpha)
 {
     int Width = 0;
     int Height = 0;
@@ -1054,15 +1061,17 @@ FTextureBase::FImageData FTextureCube::LoadPqPng(const std::string& Filename, bo
     if (!Pixels)
         throw std::runtime_error("Failed to load PQ cubemap face: " + Filename);
 
-    const auto& LinearHalf = PqToLinearHalf();
+    const auto& Linear = PqToLinear();
     const std::size_t ComponentCount = std::size_t(Width) * Height * STBI_rgb_alpha;
     auto* Samples = Pixels.get();
     for (std::size_t i = 0; i < ComponentCount; i += STBI_rgb_alpha)
     {
-        Samples[i]     = LinearHalf[Samples[i]];
-        Samples[i + 1] = LinearHalf[Samples[i + 1]];
-        Samples[i + 2] = LinearHalf[Samples[i + 2]];
-        Samples[i + 3] = bHasAlpha ? LinearHalf[Samples[i + 3]] : 0;
+        const glm::vec3 Bt2020(Linear[Samples[i]], Linear[Samples[i + 1]], Linear[Samples[i + 2]]);
+        const glm::vec3 Srgb = kLinearBt2020ToSrgb * Bt2020;
+        Samples[i]     = glm::packHalf1x16(Srgb.r);
+        Samples[i + 1] = glm::packHalf1x16(Srgb.g);
+        Samples[i + 2] = glm::packHalf1x16(Srgb.b);
+        Samples[i + 3] = bHasAlpha ? glm::packHalf1x16(Linear[Samples[i + 3]]) : 0;
     }
 
     FImageData ImageData;
@@ -1078,7 +1087,7 @@ void FTextureCube::CreateCubemap(const std::array<std::string, 6>& Filenames, vk
 {
     std::array<EPng16Kind, 6> FaceKinds{};
     bool bDecodePq = false;
-    if (Png16Transfer == EPng16Transfer::kPq)
+    if (Png16Transfer == EPng16Transfer::kBt2020Pq)
     {
         for (std::size_t i = 0; i < Filenames.size(); ++i)
             FaceKinds[i] = DetectPng16(Filenames[i]);
@@ -1086,7 +1095,7 @@ void FTextureCube::CreateCubemap(const std::array<std::string, 6>& Filenames, vk
         if (std::any_of(FaceKinds.begin() + 1, FaceKinds.end(),
                         [bDecodePq](EPng16Kind Kind) { return (Kind != EPng16Kind::kNone) != bDecodePq; }))
         {
-            throw std::runtime_error("Cubemap faces must all be PQ RGB16/RGBA16 PNGs or all be SDR: " + Filenames.front());
+            throw std::runtime_error("Cubemap faces must all be BT.2020 PQ RGB16/RGBA16 PNGs or all be SDR: " + Filenames.front());
         }
     }
     if (bDecodePq)
@@ -1104,7 +1113,7 @@ void FTextureCube::CreateCubemap(const std::array<std::string, 6>& Filenames, vk
     const auto LoadFace = [&](std::size_t FaceIndex)
     {
         const auto& Path = Filenames[FaceIndex];
-        return bDecodePq ? LoadPqPng(Path, bFlipVertically, FaceKinds[FaceIndex] == EPng16Kind::kRgba)
+        return bDecodePq ? LoadBt2020PqPng(Path, bFlipVertically, FaceKinds[FaceIndex] == EPng16Kind::kRgba)
                          : LoadImage(Path.c_str(), 0, InitialFormat, bFlipVertically);
     };
     auto FirstFace = LoadFace(0);
@@ -1125,8 +1134,8 @@ void FTextureCube::CreateCubemap(const std::array<std::string, 6>& Filenames, vk
         CubemapData.insert(CubemapData.end(), Face.Data.begin(), Face.Data.end());
     }
 
-    // Only kPq defines alpha semantics: PQ RGBA16 keeps its decoded alpha channel, while SDR faces expose 0.
-    const auto ViewComponents = Png16Transfer == EPng16Transfer::kPq && !bDecodePq
+    // In BT.2020 PQ skybox mode, SDR faces expose zero H-alpha luminance.
+    const auto ViewComponents = Png16Transfer == EPng16Transfer::kBt2020Pq && !bDecodePq
         ? vk::ComponentMapping(vk::ComponentSwizzle::eIdentity, vk::ComponentSwizzle::eIdentity,
                                vk::ComponentSwizzle::eIdentity, vk::ComponentSwizzle::eZero)
         : vk::ComponentMapping();
